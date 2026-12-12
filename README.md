@@ -1,10 +1,10 @@
 # Inkling-2-Small on 3× RTX PRO 6000 (sm120) at TP3
 
-Patches and launch scripts for serving [mel-bw/Inkling-2-Small-EXL3-3.17bpw](https://huggingface.co/mel-bw/Inkling-2-Small-EXL3-3.17bpw) on three 96 GB Blackwell workstation cards with **NVIDIA Hyperflare** (text + DSpark, recommended) or **vLLM** (text + vision).
+Patches and launch scripts for serving [mel-bw/Inkling-2-Small-EXL3-3.17bpw](https://huggingface.co/mel-bw/Inkling-2-Small-EXL3-3.17bpw) on three 96 GB Blackwell workstation cards with **NVIDIA Hyperflare** (recommended) or **vLLM**. Text, image input, and DSpark speculative decoding are supported on both.
 
 ## Hyperflare
 
-Tested on 3× RTX PRO 6000 Blackwell Max-Q (250/255/280 W, PCIe Gen5 x16, P2P enabled), AMD EPYC 8325P, driver 620.70.10, CUDA 13.5, Python 3.12. Exported text-only (`--language-model-only`), max concurrency 4, prefill chunk 4096, FP8 KV cache, 1,048,576-token context, DSpark adaptive verification.
+Tested on 3× RTX PRO 6000 Blackwell Max-Q (250/255/280 W, PCIe Gen5 x16, P2P enabled), AMD EPYC 8325P, driver 620.70.10, CUDA 13.5, Python 3.12. Max concurrency 4, prefill chunk 4096, FP8 KV cache, 1,048,576-token context, DSpark adaptive verification, text + vision.
 
 | | Hyperflare (FP8 KV + DSpark) |
 |---|---|
@@ -12,8 +12,8 @@ Tested on 3× RTX PRO 6000 Blackwell Max-Q (250/255/280 W, PCIe Gen5 x16, P2P en
 | Prefill, 32k-token prompt | 8,135–8,170 tok/s |
 | Decode, c=1 (4-prompt mean) | 207.8 tok/s (`12.70 ms`/round, 2.59 tok/round) |
 | Decode, c=4 total | 484.5 tok/s |
-| KV cache capacity | 1,856,768 tokens (40.5 GiB VRAM + 13.4 GiB host prefix cache) |
-| Startup time | ~28 s (235.0 GiB weights in 21.1 s) |
+| KV cache capacity | 1,316,096 tokens (vision + `-2G` VRAM reserve/GPU) · 1,856,768 tokens (text-only, full VRAM) |
+| Startup time | ~28–43 s (~236.8 GiB weights) |
 
 Base versions and patches:
 

@@ -1,17 +1,255 @@
 --- a/do_gemm.cu
 +++ b/do_gemm.cu
-@@ -11,6 +11,7 @@
+@@ -10,6 +10,8 @@
+ // K is walked in SK-deep slabs whose B fragments live in registers; A is streamed 16 rows at a time through shared memory.
  // A must already be in the rotated (input-Hadamard) domain, as for the fused kernel; C is fp32, rotated output domain.
  #include <cuda_fp16.h>
- #include <cuda_bf16.h>
++#include <cuda_bf16.h>
 +#include <cuda_fp8.h>
  #include <torch/extension.h>
  #include <c10/cuda/CUDAStream.h>
  #include <c10/cuda/CUDAGuard.h>
-@@ -444,10 +445,404 @@
-         cursor.data_ptr<int>(), tok.data_ptr<int64_t>(), (half*) wts.data_ptr(), row_exp.data_ptr<int>(), inv.data_ptr<int64_t>());
+@@ -163,6 +165,53 @@
+     had_hf_r_128_inner<true, false>(in, xu + (size_t)r * hidden + off * 128, (const half*) suh_u[e] + off * 128, HSCALE);
  }
  
++// Gather + input Hadamard for gated experts: one source load feeds both transforms, 2 blocks per warp.
++__device__ __forceinline__ void had4(const half4 v, const half4 s, float& h0, float& h1, float& h2, float& h3)
++{
++    half2 a = __hmul2(v.x, s.x), b = __hmul2(v.y, s.y);
++    float v0 = __half2float(__low2half(a)), v1 = __half2float(__high2half(a));
++    float v2 = __half2float(__low2half(b)), v3 = __half2float(__high2half(b));
++    float s0 = v0 + v1, d0 = v0 - v1, s1 = v2 + v3, d1 = v2 - v3;
++    h0 = s0 + s1; h1 = d0 + d1; h2 = s0 - s1; h3 = d0 - d1;
++}
++// k_gather_had3: like k_gather_had2, but each warp handles G consecutive 128-blocks of one row and issues all of their
++// loads before any math, so G loads are in flight per lane (latency hiding). Bit-identical arithmetic.
++template <int G>
++__global__ void k_gather_had3(const half* __restrict__ x, const int64_t* __restrict__ tok, const int* __restrict__ row_exp,
++                              const int64_t* __restrict__ suh_g, const int64_t* __restrict__ suh_u, half* __restrict__ xg,
++                              half* __restrict__ xu, int R, int hidden, int n_exp)
++{
++    const int wpt = hidden / 128 / G;      // warps per row
++    const int w = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
++    const int t = threadIdx.x & 31;
++    if (w >= R * wpt) return;
++    const int r = w / wpt, off0 = (w % wpt) * G, e = row_exp[r];
++    if (e < 0 || e >= n_exp) return;
++    const half* src = x + tok[r] * hidden;
++    const half* pg = (const half*) suh_g[e];
++    const half* pu = (const half*) suh_u[e];
++    half4 v[G], sg[G], su[G];
++    #pragma unroll
++    for (int i = 0; i < G; ++i) {
++        v[i] = ((const half4*) (src + (off0 + i) * 128))[t];
++        sg[i] = ((const half4*) (pg + (off0 + i) * 128))[t];
++        su[i] = ((const half4*) (pu + (off0 + i) * 128))[t];
++    }
++    #pragma unroll
++    for (int i = 0; i < G; ++i) {
++        float g0, g1, g2, g3, u0, u1, u2, u3;
++        had4(v[i], sg[i], g0, g1, g2, g3);
++        had4(v[i], su[i], u0, u1, u2, u3);
++        shuffle_had_f4x32(g0, g1, g2, g3, t);
++        shuffle_had_f4x32(u0, u1, u2, u3, t);
++        half4 og, ou;
++        og.x = __floats2half2_rn(g0 * HSCALE, g1 * HSCALE); og.y = __floats2half2_rn(g2 * HSCALE, g3 * HSCALE);
++        ou.x = __floats2half2_rn(u0 * HSCALE, u1 * HSCALE); ou.y = __floats2half2_rn(u2 * HSCALE, u3 * HSCALE);
++        ((half4*) (xg + (size_t) r * hidden + (off0 + i) * 128))[t] = og;
++        ((half4*) (xu + (size_t) r * hidden + (off0 + i) * 128))[t] = ou;
++    }
++}
++
+ __global__ void k_guad(half* __restrict__ cg, const half* __restrict__ cu, const int* __restrict__ row_exp,
+                        const int64_t* __restrict__ svh_g, const int64_t* __restrict__ svh_u, const int64_t* __restrict__ suh_d,
+                        int R, int inter, float act_limit, int act_fn, int n_exp)
+@@ -210,7 +259,9 @@
+     auto jg = g_tr.index_select(0, job_exp), ju = u_tr.index_select(0, job_exp), jd = d_tr.index_select(0, job_exp);
+     const int T = 256;
+     auto blocks = [&](int warps) { return (warps * 32 + T - 1) / T; };
+-    k_gather_had<<<blocks(R * (hidden / 128)), T, 0, stream>>>((const half*) x.data_ptr(), tok.data_ptr<int64_t>(), row_exp.data_ptr<int>(),
++    if (gated) k_gather_had3<2><<<blocks(R * (hidden / 256)), T, 0, stream>>>((const half*) x.data_ptr(), tok.data_ptr<int64_t>(), row_exp.data_ptr<int>(),
++        g_suh.data_ptr<int64_t>(), u_suh.data_ptr<int64_t>(), (half*) xg.data_ptr(), (half*) xu.data_ptr(), R, hidden, (int) n_exp);
++    else k_gather_had<<<blocks(R * (hidden / 128)), T, 0, stream>>>((const half*) x.data_ptr(), tok.data_ptr<int64_t>(), row_exp.data_ptr<int>(),
+         g_suh.data_ptr<int64_t>(), u_suh.data_ptr<int64_t>(), (half*) xg.data_ptr(), (half*) xu.data_ptr(), R, hidden, gated, (int) n_exp);
+     auto xg_v = xg.narrow(0, 0, R), xu_v = xu.narrow(0, 0, R);
+     if (gated) launch_do_gemm(xg_v, cg.data_ptr(), true, inter, job_row0, job_rows, jg, bits, cb, stream);
+@@ -222,8 +273,576 @@
+         tok.data_ptr<int64_t>(), (const half*) wts.data_ptr(), row_exp.data_ptr<int>(), d_svh.data_ptr<int64_t>(), R, hidden, (int) n_exp);
+ }
+ 
++// Gather-combine of the MoE output: one warp per (token, 128-column block) reads the token's topk down-projection rows
++// (inv maps token*topk + k -> sorted row), applies the output Hadamard * HSCALE * routing weight and the svh scale
++// (k_d_out's arithmetic), sums them in k order in fp32 and writes the token's output once, in bf16.
++// Replaces zero-fill + k_d_out atomics + the fp32 -> bf16 cast.
++__global__ void k_combine(const half* __restrict__ d, __nv_bfloat16* __restrict__ out, const int64_t* __restrict__ inv,
++                          const half* __restrict__ wts, const int* __restrict__ row_exp, const int64_t* __restrict__ svh_d,
++                          int T, int topk, int hidden, int n_exp)
++{
++    const int wpt = hidden / 128;
++    const int w = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
++    const int lane = threadIdx.x & 31;
++    if (w >= T * wpt) return;
++    const int t = w / wpt, c = w % wpt;
++    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
++    for (int k = 0; k < topk; ++k)
++    {
++        const int64_t r = inv[(int64_t) t * topk + k];
++        const int e = row_exp[r];
++        if (e < 0 || e >= n_exp) continue;   // padded-token sentinel rows
++        half4 v = ((const half4*) (d + r * hidden + c * 128))[lane];
++        float v0 = __half2float(__low2half(v.x)), v1 = __half2float(__high2half(v.x));
++        float v2 = __half2float(__low2half(v.y)), v3 = __half2float(__high2half(v.y));
++        float s0 = v0 + v1, d0 = v0 - v1, s1 = v2 + v3, d1 = v2 - v3;
++        float h0 = s0 + s1, h1 = d0 + d1, h2 = s0 - s1, h3 = d0 - d1;
++        shuffle_had_f4x32(h0, h1, h2, h3, lane);
++        const float rs = 0.088388347648f * __half2float(wts[r]);
++        h0 *= rs; h1 *= rs; h2 *= rs; h3 *= rs;
++        const half4 sv = ((const half4*) ((const half*) svh_d[e] + c * 128))[lane];
++        acc0 += h0 * __low2float(sv.x); acc1 += h1 * __high2float(sv.x);
++        acc2 += h2 * __low2float(sv.y); acc3 += h3 * __high2float(sv.y);
++    }
++    __nv_bfloat162 o01 = __floats2bfloat162_rn(acc0, acc1), o23 = __floats2bfloat162_rn(acc2, acc3);
++    __nv_bfloat162* op = (__nv_bfloat162*) (out + (int64_t) t * hidden + c * 128 + lane * 4);
++    op[0] = o01; op[1] = o23;
++}
++
++// do_moe with the gather-combine epilogue: out is bf16 [T, hidden], written in full (no zero-fill needed).
++void do_moe_gc(torch::Tensor x, torch::Tensor out, torch::Tensor tok, torch::Tensor inv, torch::Tensor wts, torch::Tensor row_exp,
++               torch::Tensor job_row0, torch::Tensor job_rows, torch::Tensor job_exp,
++               torch::Tensor g_tr, torch::Tensor g_suh, torch::Tensor g_svh, torch::Tensor u_tr, torch::Tensor u_suh, torch::Tensor u_svh,
++               torch::Tensor d_tr, torch::Tensor d_suh, torch::Tensor d_svh,
++               torch::Tensor xg, torch::Tensor xu, torch::Tensor cg, torch::Tensor cu,
++               int64_t bits, int64_t cb, double act_limit, int64_t act_fn, int64_t n_exp, int64_t topk)
++{
++    const at::cuda::OptionalCUDAGuard guard(device_of(x));
++    auto stream = at::cuda::getCurrentCUDAStream().stream();
++    const int R = tok.size(0), hidden = x.size(1), inter = cg.size(1), T = out.size(0);
++    if (R == 0) return;
++    TORCH_CHECK(out.scalar_type() == torch::kBFloat16 && R == T * topk, "do_moe_gc: bf16 out, R == T * topk");
++    const bool gated = act_fn != MOE_ACT_RELU2_NOGATE;
++    auto jg = g_tr.index_select(0, job_exp), ju = u_tr.index_select(0, job_exp), jd = d_tr.index_select(0, job_exp);
++    const int TH = 256;
++    auto blocks = [&](int64_t warps) { return (int) ((warps * 32 + TH - 1) / TH); };
++    if (gated) k_gather_had3<2><<<blocks((int64_t) R * (hidden / 256)), TH, 0, stream>>>((const half*) x.data_ptr(), tok.data_ptr<int64_t>(), row_exp.data_ptr<int>(),
++        g_suh.data_ptr<int64_t>(), u_suh.data_ptr<int64_t>(), (half*) xg.data_ptr(), (half*) xu.data_ptr(), R, hidden, (int) n_exp);
++    else k_gather_had<<<blocks((int64_t) R * (hidden / 128)), TH, 0, stream>>>((const half*) x.data_ptr(), tok.data_ptr<int64_t>(), row_exp.data_ptr<int>(),
++        g_suh.data_ptr<int64_t>(), u_suh.data_ptr<int64_t>(), (half*) xg.data_ptr(), (half*) xu.data_ptr(), R, hidden, gated, (int) n_exp);
++    auto xg_v = xg.narrow(0, 0, R), xu_v = xu.narrow(0, 0, R);
++    if (gated) launch_do_gemm(xg_v, cg.data_ptr(), true, inter, job_row0, job_rows, jg, bits, cb, stream);
++    launch_do_gemm(xu_v, cu.data_ptr(), true, inter, job_row0, job_rows, ju, bits, cb, stream);
++    k_guad<<<blocks((int64_t) R * (inter / 128)), TH, 0, stream>>>((half*) cg.data_ptr(), (const half*) cu.data_ptr(), row_exp.data_ptr<int>(),
++        g_svh.data_ptr<int64_t>(), u_svh.data_ptr<int64_t>(), d_suh.data_ptr<int64_t>(), R, inter, (float) act_limit, (int) act_fn, (int) n_exp);
++    launch_do_gemm(cg.narrow(0, 0, R), xg.data_ptr(), true, hidden, job_row0, job_rows, jd, bits, cb, stream);
++    k_combine<<<blocks((int64_t) T * (hidden / 128)), TH, 0, stream>>>((const half*) xg.data_ptr(), (__nv_bfloat16*) out.data_ptr(),
++        inv.data_ptr<int64_t>(), (const half*) wts.data_ptr(), row_exp.data_ptr<int>(), d_svh.data_ptr<int64_t>(), T, (int) topk, hidden, (int) n_exp);
++}
++
++
++// ---- MoE job builder (replaces the stable sort + gather/scatter + scan/search chain in Python) ---------------------
++// From routed ids [T, topk] (negative = padded token -> sentinel expert n_exp) and weights [T, topk] (fp32):
++//   rows grouped by expert (order within an expert is arbitrary: every row is computed independently and the
++//   combine sums each token's rows in k order, so outputs do not depend on it),
++//   tok[row] = token + t0, wts[row] = fp16 weight, row_exp[row] = expert, inv[token*topk + k] = row,
++//   jobs: job_row0 / job_rows / job_exp for <= JR rows of one expert each, padded to the fixed job count with rows = 0.
++__global__ void k_bj_count(const int64_t* __restrict__ ids, int n, int n_exp, int* __restrict__ count)
++{
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n) return;
++    int64_t e = ids[i];
++    if (e < 0 || e >= n_exp) e = n_exp;
++    atomicAdd(&count[e], 1);
++}
++__global__ void k_bj_scan(int* __restrict__ count, int* __restrict__ cursor, int n_exp, int JR,
++                          int* __restrict__ job_row0, int* __restrict__ job_rows, int64_t* __restrict__ job_exp, int J)
++{
++    // single block: exclusive scans over n_exp + 1 experts (n_exp <= 1023)
++    __shared__ int first[1024], jstart[1025];
++    const int t = threadIdx.x;
++    if (t == 0) {
++        int acc = 0, jacc = 0;
++        for (int e = 0; e <= n_exp; ++e) {
++            first[e] = acc; acc += count[e];
++            jstart[e] = jacc; if (e < n_exp) jacc += (count[e] + JR - 1) / JR;
++        }
++        jstart[n_exp + 1] = jacc;
++    }
++    __syncthreads();
++    for (int e = t; e <= n_exp; e += blockDim.x) cursor[e] = first[e];
++    const int total = jstart[n_exp];
++    for (int j = t; j < J; j += blockDim.x) {
++        if (j >= total) { job_row0[j] = 0; job_rows[j] = 0; job_exp[j] = n_exp - 1; continue; }
++        int lo = 0, hi = n_exp - 1;               // expert whose job range holds j
++        while (lo < hi) { const int mid = (lo + hi + 1) / 2; if (jstart[mid] <= j) lo = mid; else hi = mid - 1; }
++        const int k = j - jstart[lo];
++        job_row0[j] = first[lo] + JR * k;
++        job_rows[j] = min(JR, count[lo] - JR * k);
++        job_exp[j] = lo;
++    }
++}
++// k_bj_scan2: all threads load the counts, a block-wide exclusive scan (Hillis-Steele in shared memory) builds the first
++// row and the first job of every expert, then threads fill the job table. Same outputs as k_bj_scan.
++__global__ void k_bj_scan2(const int* __restrict__ count, int* __restrict__ cursor, int n_exp, int JR,
++                           int* __restrict__ job_row0, int* __restrict__ job_rows, int64_t* __restrict__ job_exp, int J)
++{
++    __shared__ int a[1024], b[1024], c[1024];   // rows scan, jobs scan, counts; n_exp + 1 <= 1024
++    const int t = threadIdx.x, n = n_exp + 1;
++    const int cnt = t < n ? count[t] : 0;
++    c[t] = cnt;
++    a[t] = cnt;
++    b[t] = (t < n_exp) ? (cnt + JR - 1) / JR : 0;
++    __syncthreads();
++    for (int off = 1; off < 1024; off <<= 1) {          // inclusive scans
++        const int va = t >= off ? a[t - off] : 0, vb = t >= off ? b[t - off] : 0;
++        __syncthreads();
++        a[t] += va; b[t] += vb;
++        __syncthreads();
++    }
++    // exclusive: first[e] = a[e] - c[e]; jstart[e] = b[e] - njobs[e]
++    if (t < n) cursor[t] = a[t] - c[t];
++    const int total = b[n_exp - 1];
++    __syncthreads();
++    for (int j = t; j < J; j += blockDim.x) {
++        if (j >= total) { job_row0[j] = 0; job_rows[j] = 0; job_exp[j] = n_exp - 1; continue; }
++        int lo = 0, hi = n_exp - 1;                      // first expert whose inclusive job end exceeds j
++        while (lo < hi) { const int mid = (lo + hi) / 2; if (b[mid] > j) hi = mid; else lo = mid + 1; }
++        const int js = b[lo] - (c[lo] + JR - 1) / JR, k = j - js;
++        job_row0[j] = a[lo] - c[lo] + JR * k;
++        job_rows[j] = min(JR, c[lo] - JR * k);
++        job_exp[j] = lo;
++    }
++}
++__global__ void k_bj_scatter(const int64_t* __restrict__ ids, const float* __restrict__ w, int n, int topk, int n_exp, int64_t t0,
++                             int* __restrict__ cursor, int64_t* __restrict__ tok, half* __restrict__ wts, int* __restrict__ row_exp,
++                             int64_t* __restrict__ inv)
++{
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n) return;
++    int64_t e = ids[i];
++    if (e < 0 || e >= n_exp) e = n_exp;
++    const int r = atomicAdd(&cursor[e], 1);
++    tok[r] = i / topk + t0;
++    wts[r] = __float2half(w[i]);
++    row_exp[r] = (int) e;
++    inv[i] = r;
++}
++void build_jobs(torch::Tensor ids, torch::Tensor w, int64_t t0, int64_t n_exp, int64_t JR,
++                torch::Tensor count, torch::Tensor cursor, torch::Tensor tok, torch::Tensor wts, torch::Tensor row_exp,
++                torch::Tensor inv, torch::Tensor job_row0, torch::Tensor job_rows, torch::Tensor job_exp)
++{
++    const at::cuda::OptionalCUDAGuard guard(device_of(ids));
++    auto stream = at::cuda::getCurrentCUDAStream().stream();
++    const int n = ids.numel(), topk = ids.size(1), J = job_row0.size(0);
++    TORCH_CHECK(ids.is_contiguous() && w.is_contiguous() && w.scalar_type() == torch::kFloat && n_exp < 1024, "build_jobs inputs");
++    cudaMemsetAsync(count.data_ptr(), 0, (n_exp + 1) * sizeof(int), stream);
++    const int TB = 256, nb = (n + TB - 1) / TB;
++    k_bj_count<<<nb, TB, 0, stream>>>(ids.data_ptr<int64_t>(), n, (int) n_exp, count.data_ptr<int>());
++    k_bj_scan2<<<1, 1024, 0, stream>>>(count.data_ptr<int>(), cursor.data_ptr<int>(), (int) n_exp, (int) JR,
++        job_row0.data_ptr<int>(), job_rows.data_ptr<int>(), job_exp.data_ptr<int64_t>(), J);
++    k_bj_scatter<<<nb, TB, 0, stream>>>(ids.data_ptr<int64_t>(), w.data_ptr<float>(), n, topk, (int) n_exp, t0,
++        cursor.data_ptr<int>(), tok.data_ptr<int64_t>(), (half*) wts.data_ptr(), row_exp.data_ptr<int>(), inv.data_ptr<int64_t>());
++}
++
 +
 +// ---- Prefill FP8 (E4M3) decode-once grouped GEMM with fused per-256-slab Hadamard quantization ----
 +#define INV_WSCALE_F (1.0f / 64.0f)
@@ -408,8 +646,8 @@
  PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
  {
      m.def("do_gemm", &do_gemm, "decode-once grouped EXL3 GEMM (prefill MoE)");
-     m.def("build_jobs", &build_jobs, "MoE job builder (count, scan, scatter)");
-     m.def("do_moe_gc", &do_moe_gc, "do_moe with gather-combine output (bf16, no atomics)");
++    m.def("build_jobs", &build_jobs, "MoE job builder (count, scan, scatter)");
++    m.def("do_moe_gc", &do_moe_gc, "do_moe with gather-combine output (bf16, no atomics)");
 +    m.def("do_moe_fp8_gc", &do_moe_fp8_gc, "FP8 E4M3 do_moe with fused per-256-slab Hadamard and gather-combine");
      m.def("do_moe", &do_moe, "decode-once big-expert MoE pipeline (gather+had, gate/up GEMM, guad, down GEMM, had+scatter)");
  }

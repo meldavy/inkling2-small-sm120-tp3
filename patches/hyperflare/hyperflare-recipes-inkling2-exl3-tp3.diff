@@ -374,7 +374,7 @@ diff --git a/hyperflare_recipes/recipes/inkling2/recipe.py b/hyperflare_recipes/
 index c1105cf9..f9717858 100644
 --- a/hyperflare_recipes/recipes/inkling2/recipe.py
 +++ b/hyperflare_recipes/recipes/inkling2/recipe.py
-@@ -86,3 +86,19 @@ MINI_RECIPE = replace(RECIPE, name="inkling2_mini", served_model_name="inkling-2
+@@ -86,3 +86,20 @@ MINI_RECIPE = replace(RECIPE, name="inkling2_mini", served_model_name="inkling-2
          stored_bytes=19_525_870_752, device_bytes=20_263_810_112, draft_bytes=737_939_360),),
      ranks=MappingProxyType({1: RankCosts(107_347_968, 2_621_440, 3 << 30)}),
      plain_ranks=MappingProxyType({1: RankCosts(98_435_072, 2_097_152, 3 << 30)}))
@@ -389,7 +389,8 @@ index c1105cf9..f9717858 100644
 +            draft_head_choices=("nvfp4", "mxfp8"),
 +            markov_head_choices=("nvfp4",),
 +        )),
-+    checkpoints=(Checkpoint(alias="inkling-2-small-exl3", repository="mel-bw/Inkling-2-Small-EXL3-3.17bpw",
++    checkpoints=(Checkpoint(alias="inkling-2-small-exl3",
++        repository=__import__("os").environ.get("FLARE_INKLING2_EXL3_VIEW", "mel-bw/Inkling-2-Small-EXL3-3.17bpw"),
 +        revision="local", architecture="Inkling2ForConditionalGeneration", stored_bytes=247_111_520_256,
 +        device_bytes=247_600_000_000, expansion_bytes=0, draft_bytes=3_423_429_800),),
 +    ranks=MappingProxyType({3: RankCosts(46_940_160, 983_040, 5 << 30)}),
