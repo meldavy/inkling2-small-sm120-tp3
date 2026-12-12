@@ -1,0 +1,912 @@
+diff --git a/hyperflare_recipes/components/parallel_draft.py b/hyperflare_recipes/components/parallel_draft.py
+index 36ae5c9a..bf8a5ede 100644
+--- a/hyperflare_recipes/components/parallel_draft.py
++++ b/hyperflare_recipes/components/parallel_draft.py
+@@ -159,6 +159,9 @@ class PreparedParallelDraftRound:
+             name=name + ".context",
+             workspace=o.workspace,
+         )
++        import inspect as _inspect
++        self._context_takes_angles = bool(self.context is not None and "angles" in _inspect.signature(
++            type(self.context).__call__).parameters)
+         block = o.block_size
+         self.draft_metadata = Metadata.allocate(b * block, b, blocks, device, samples=b * block)
+         if w == 1 or not generate_proposals:
+@@ -843,7 +846,10 @@ class PreparedParallelDraftRound:
+                 selected_hidden = hidden.view(b, w, o.weights.config.text["hidden_size"])[rows, (counts - 1).long().clamp_min(0)]
+             save_hidden(selected_hidden, o.pool.last_hidden, metadata.state_rows, counts > 0)
+         if self.context is not None:
+-            context_angles = (records[3] if isinstance(records, tuple) and len(records) >= 4 else None)
++            # Rotary angles ride in the target's verify records (DeepSeek: records[3]); only a context whose call
++            # takes `angles` receives them (Inkling's records[3] is the MLP convolution history, not angles).
++            context_angles = (records[3] if self._context_takes_angles and isinstance(records, tuple)
++                              and len(records) >= 4 else None)
+             if pending_context_tail is not None:
+                 self.context.finish_context_tail(
+                     pending_context_tail, counts, metadata, dependencies=(o.pool.last_hidden,),
+diff --git a/hyperflare_recipes/recipes/__init__.py b/hyperflare_recipes/recipes/__init__.py
+index 47c87708..c9764ddb 100644
+--- a/hyperflare_recipes/recipes/__init__.py
++++ b/hyperflare_recipes/recipes/__init__.py
+@@ -37,8 +37,9 @@ def recipes() -> tuple[Recipe, ...]:
+     from .muse_spark.recipe import RECIPE as muse_spark
+     from .inkling2.recipe import RECIPE as inkling2
+     from .inkling2.recipe import MINI_RECIPE as inkling2_mini
++    from .inkling2.recipe import EXL3_RECIPE as inkling2_exl3
+ 
+-    return qwen38, qwen38_dense, glm53, deepseek41, deepseek4, mimo_v2, kimi3, kimi31, step5, nemotron_h, minimax_m3, gemma4, muse_spark, inkling2_mini, inkling2
++    return qwen38, qwen38_dense, glm53, deepseek41, deepseek4, mimo_v2, kimi3, kimi31, step5, nemotron_h, minimax_m3, gemma4, muse_spark, inkling2_mini, inkling2, inkling2_exl3
+ 
+ 
+ def aliases() -> tuple[str, ...]:
+diff --git a/hyperflare_recipes/recipes/inkling2/bootstrap.py b/hyperflare_recipes/recipes/inkling2/bootstrap.py
+index 40f47de9..d82e26e4 100644
+--- a/hyperflare_recipes/recipes/inkling2/bootstrap.py
++++ b/hyperflare_recipes/recipes/inkling2/bootstrap.py
+@@ -24,7 +24,7 @@ from ignition.components.state_transfer import StateCommands
+ from ignition.preparation.capture import capture_forwards
+ from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+ from ignition.preparation.collectives import (CollectivePreparation, create_all_reduce_runtime, create_all_gather_runtime,
+-                                              create_roce_runtime)
++                                              create_dma_all_reduce_runtime, create_roce_runtime)
+ from ignition.preparation.execution import GraphSignature
+ from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
+ from ignition.preparation.host_memory import release_unused
+@@ -87,11 +87,11 @@ class PreparationConfig(BasePreparationConfig):
+         if not isinstance(self.parameters, Inkling2Parameters):
+             raise TypeError("Inkling 2 PreparationConfig requires Inkling2Parameters")
+         placements = tuple(zip(self.hosts or ("",) * len(self.devices), self.devices))
+-        if (not isinstance(self.devices, tuple) or len(self.devices) not in (1, 4)
++        if (not isinstance(self.devices, tuple) or len(self.devices) not in (1, 3, 4)
+                 or len(set(placements)) != len(self.devices)
+                 or self.hosts is not None and (not isinstance(self.hosts, tuple) or len(self.hosts) != len(self.devices))
+                 or any(type(d) is not int or d < 0 for d in self.devices)):
+-            raise ValueError("Inkling 2 preparation requires 1 or 4 distinct GPUs")
++            raise ValueError("Inkling 2 preparation requires 1, 3 (EXL3 TP3) or 4 distinct GPUs")
+         validate_host_topology(self.roce_ring, self.roce_chain, self.hosts)
+         request_capacity(self.max_active)
+         if not 1 <= self.max_active <= 32:
+@@ -160,7 +160,7 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, hi
+     """
+     slots, world = request_capacity(config.max_active), len(config.devices)
+     if world == 1:
+-        return None, None, None, None
++        return None, None, None, None, None
+     tokens = max(config.prefill_chunk_size, config.decode_tokens)
+     vocabulary_rows = max(config.decode_samples, slots)
+     if coordinator.spans_hosts:
+@@ -174,17 +174,20 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, hi
+             hidden_size=hidden, gather_bytes=vocabulary_rows * local_vocabulary * 4,
+             ring=config.roce_ring, ring_open=config.roce_chain, core_storage=core_storage)
+         drafting = runtime if config.drafting else None
+-        return runtime, runtime, drafting, drafting
++        return runtime, runtime, runtime, drafting, drafting
+     ipc = core_storage.peer_storage
+-    runtime = create_all_reduce_runtime(group, device, max_tokens=min(tokens, 1024),
++    decode_ar_tokens = max(config.decode_tokens, slots * draft_block if config.drafting else 0, 128)
++    runtime = create_all_reduce_runtime(group, device, max_tokens=min(tokens, decode_ar_tokens),
+         hidden_size=hidden, element_bytes=4, ipc=ipc)
++    prefill_runtime = create_dma_all_reduce_runtime(group, device, max_tokens=tokens,
++        hidden_size=hidden, element_bytes=2, ipc=ipc)
+     vocabulary = create_all_gather_runtime(group, device, max_rows=vocabulary_rows,
+         columns=2 * local_vocabulary * world, ipc=ipc)
+     sampling = (create_all_gather_runtime(group, device, max_rows=config.decode_samples,
+         columns=64 * world, ipc=ipc) if config.drafting else None)
+     logprob = (create_all_gather_runtime(group, device, max_rows=config.decode_samples,
+         columns=512 * world, ipc=ipc) if config.drafting else None)
+-    return runtime, vocabulary, sampling, logprob
++    return runtime, prefill_runtime, vocabulary, sampling, logprob
+ 
+ 
+ class _Softcapped:
+@@ -275,7 +278,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
+         width = max((w for _, w, _ in config.speculative_round_shapes), default=1)
+         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + width), device=device)
+         coordinator = CollectivePreparation(group) if group is not None else None
+-        runtime, vocabulary_runtime, sampling_runtime, logprob_runtime = _collective_runtimes(
++        runtime, prefill_runtime, vocabulary_runtime, sampling_runtime, logprob_runtime = _collective_runtimes(
+             config, group, device, coordinator=coordinator, core_storage=core_storage,
+             hidden=text.hidden, local_vocabulary=weights.head.shape[0],
+             draft_block=model.draft.block)
+@@ -286,6 +289,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
+             identity_payload["draft_head_quantization"] = config.draft_head_quantization
+         if config.markov_head_quantization is not None:
+             identity_payload["markov_head_quantization"] = config.markov_head_quantization
++        import os as _os
++        _draft_mlp_q = _os.environ.get("FLARE_INKLING2_DRAFT_MLP_QUANT", "").strip().lower()
++        if _draft_mlp_q in ("mxfp8", "nvfp4"):
++            identity_payload["draft_mlp_quantization"] = _draft_mlp_q
+         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True, default=str).encode()).hexdigest()
+         session = RecordedPreparationSession(compile_workers=config.compile_workers,
+             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
+@@ -346,8 +353,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
+                     name = f"{mode}{capacity}" + (suffix if mode == "prefill" else "")
+                     m = Metadata.allocate(capacity, rows, blocks, device)
+                     storage = prefill_storage if mode == "prefill" else decode_storage
++                    dec_collectives = (dict(collectives, runtime=prefill_runtime, tail_runtime=runtime)
++                                       if mode == "prefill" and prefill_runtime is not None else collectives)
+                     decoder = decoder_type(mode_weights, None, storage.rows(capacity, rows), m, pool,
+-                        mode=mode, session=session, workspace=arena, name=name, **collectives)
++                        mode=mode, session=session, workspace=arena, name=name, **dec_collectives)
+                     batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool,
+                         validate_prefill=vision_state.validate_prefill if mode == "prefill" and vision_state else None)
+                     forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=runtime,
+diff --git a/hyperflare_recipes/recipes/inkling2/config.py b/hyperflare_recipes/recipes/inkling2/config.py
+index e8df898c..80e3d23f 100644
+--- a/hyperflare_recipes/recipes/inkling2/config.py
++++ b/hyperflare_recipes/recipes/inkling2/config.py
+@@ -20,7 +20,11 @@ VOCABULARY_ALIGNMENT = 64
+ EXPERT_ALIGNMENT = 32
+ 
+ _TOP_LEVEL = {"architectures", "model_type", "eos_token_id", "text_config", "vision_config", "mtp_config",
+-              "transformers_version", "torch_dtype", "quantization_config"}
++              "transformers_version", "torch_dtype", "quantization_config", "inkling2_exl3"}
++# Inkling-2-Small with EXL3 (MUL1 codebook) routed experts and BF16 everything else; "tp_pad_world" > 0 pads the
++# query/KV heads to the next multiple of that world size (each added KV group copies the last KV head and its query
++# heads, with zero output-projection columns, so the padded model computes the checkpoint's function).
++EXL3_EXPERTS = "exl3 mul1"
+ _TEXT = {
+     "model_max_length", "torch_dtype", "hidden_size", "num_hidden_layers", "vocab_size", "num_attention_heads",
+     "num_key_value_heads", "head_dim", "d_rel", "rel_extent", "q_bias", "o_bias", "log_scaling_n_floor",
+@@ -128,6 +132,8 @@ class TextConfig:
+     route_scale: float
+     max_positions: int
+     eos_token: int
++    checkpoint_heads: int = 0
++    checkpoint_kv_heads: int = 0
+ 
+     @property
+     def loop(self):
+@@ -296,6 +302,8 @@ class DraftConfig:
+     markov_rank: int
+     taps: tuple[int, ...]
+     max_positions: int
++    checkpoint_heads: int = 0
++    checkpoint_kv_heads: int = 0
+ 
+     @property
+     def theta(self):
+@@ -349,12 +357,28 @@ class DraftConfig:
+         return config
+ 
+ 
++def _pad_heads(config, world):
++    """Raise query/KV heads to the next KV multiple of `world`, keeping the checkpoint counts for the loader."""
++    q, kv = config.heads, config.kv_heads
++    if kv % world == 0:
++        return config
++    if q % kv:
++        raise ValueError("TP head padding requires query heads grouped evenly over KV heads")
++    new_kv = -(-kv // world) * world
++    return replace(config, heads=new_kv * (q // kv), kv_heads=new_kv, checkpoint_heads=q, checkpoint_kv_heads=kv)
++
++
+ @dataclass(frozen=True)
+ class ModelConfig:
+     text: TextConfig
+     vision: VisionConfig
+     draft: DraftConfig
+     quantization: dict
++    exl3: dict | None = None
++
++    @property
++    def tp_pad_world(self):
++        return int((self.exl3 or {}).get("tp_pad_world", 0) or 0)
+ 
+     @property
+     def hidden(self):
+@@ -400,13 +424,23 @@ class ModelConfig:
+         if mini:
+             if not quantization.get("model", {}).get("parameter_groups"):
+                 raise ValueError("Inkling 2 Mini requires hf_quant_config.json parameter_groups")
+-        elif quantization.get("quant_algo") != "NVFP4":
++        exl3 = config.get("inkling2_exl3")
++        if exl3 is not None:
++            if mini or not isinstance(exl3, dict) or exl3.get("experts") != EXL3_EXPERTS:
++                raise ValueError(f"inkling2_exl3 must declare experts={EXL3_EXPERTS!r} for Inkling-2-Small")
++        elif not mini and quantization.get("quant_algo") != "NVFP4":
+             raise ValueError("Inkling 2 preparation requires the checkpoint's NVFP4 weights")
+-        return cls(text, VisionConfig.from_dict(vision_config),
+-                   DraftConfig.from_dict(config.get("mtp_config"), text), quantization)
++        draft = DraftConfig.from_dict(config.get("mtp_config"), text)
++        world = int((exl3 or {}).get("tp_pad_world", 0) or 0)
++        if world > 1:
++            text, draft = _pad_heads(text, world), _pad_heads(draft, world)
++        return cls(text, VisionConfig.from_dict(vision_config), draft, quantization, exl3)
+ 
+     def validate_shard(self, shard):
+-        required = 1 if self.text.loop is not None else WORLD_SIZE
++        if self.exl3 is not None:
++            required = self.tp_pad_world if self.tp_pad_world > 1 else WORLD_SIZE
++        else:
++            required = 1 if self.text.loop is not None else WORLD_SIZE
+         if shard.world_size != required:
+             raise ValueError(f"this Inkling 2 checkpoint requires tensor parallelism of {required}")
+         for width in (self.text.heads, self.text.kv_heads, self.draft.heads, self.draft.kv_heads):
+diff --git a/hyperflare_recipes/recipes/inkling2/decoder.py b/hyperflare_recipes/recipes/inkling2/decoder.py
+index fa335451..5c603bee 100644
+--- a/hyperflare_recipes/recipes/inkling2/decoder.py
++++ b/hyperflare_recipes/recipes/inkling2/decoder.py
+@@ -41,7 +41,12 @@ class Scratch:
+ 
+ 
+ def reduction_dtype(runtime):
+-    """Element type of cross-rank hidden reductions: BF16 over RoCEnante, FP32 on one host."""
++    """Element type of cross-rank hidden reductions: BF16 over RoCEnante, FP32 on one host.
++    FLARE_INKLING2_REDUCTION=bf16 (default for the EXL3 TP3 build) reduces BF16 on one host too: half the PCIe bytes,
++    the numerics the EXL3 checkpoint was validated with on vLLM (BF16 partials, FP32 accumulation)."""
++    import os
++    if os.environ.get("FLARE_INKLING2_REDUCTION", "bf16") == "bf16":
++        return torch.bfloat16
+     return torch.bfloat16 if runtime is not None and _roce(runtime) else torch.float32
+ 
+ 
+@@ -92,6 +97,11 @@ class PreparedLayer(torch.nn.Module):
+ 
+     def _build_experts(self, source, weights, routes, *, tokens, mode, session, workspace, name, example):
+         del tokens
++        from .exl3_experts import Inkling2Exl3Experts, PreparedInklingExl3Experts
++        if isinstance(weights.experts, Inkling2Exl3Experts):
++            return PreparedInklingExl3Experts(source, weights.experts, routes.ids, routes.weights,
++                example("partial", source.shape), session=session, name=name + ".experts",
++                workspace=workspace).functional(session=session)
+         return PreparedRoutedExperts(source, weights.experts, routes.ids, routes.weights,
+             example("partial", source.shape), session=session, name=name + ".experts", workspace=workspace,
+             activation_mode="a4" if mode == "prefill" else "a16").functional(session=session)
+@@ -107,7 +117,7 @@ class PreparedLayer(torch.nn.Module):
+             mlp_input = self.mlp_mix((*state.blocks, state.partial, attention))[0]
+         else:
+             mlp_input = self.mlp_mix((*state.blocks, state.partial), addend=attention)[0]
+-        routes = self.router(self.router_projection(mlp_input.float()), num_valid_tokens=m.live_counts[:1])
++        routes = self.router(self.router_projection(mlp_input.to(self.router_dtype)), num_valid_tokens=m.live_counts[:1])
+         expert_partial = self.experts(mlp_input, routes.ids, routes.weights)
+         mlp_raw = self.reduction(expert_partial.to(self.reduction_dtype)).to(torch.bfloat16)
+         mlp, mlp_previous = self.mlp_convolution(mlp_raw, m)
+@@ -131,7 +141,7 @@ class PreparedLayer(torch.nn.Module):
+ class PreparedDecoder:
+     def __init__(self, weights, tables, scratch, metadata, pool, *, mode, session, name, workspace,
+                  runtime, vocabulary_runtime, coordinator, examples=None, vision_state=None,
+-                 vocabulary_parallel=False, **kwargs):
++                 vocabulary_parallel=False, tail_runtime=None, **kwargs):
+         del tables, kwargs
+         self.weights, self.pool, self.mode, self.scratch = weights, pool, mode, scratch
+         self.vision_state, self.vocabulary_parallel = vision_state, vocabulary_parallel
+@@ -144,7 +154,8 @@ class PreparedDecoder:
+         self.reduction_dtype = reduction_dtype(runtime)
+         partial = example("partial", (tokens, text.hidden), self.reduction_dtype)
+         self.reduce = PreparedChunkedAllReduce(partial, example("reduced", partial.shape, self.reduction_dtype),
+-            runtime=runtime, coordinator=coordinator, session=session, name=name + ".reduction").functional(session=session)
++            runtime=runtime, coordinator=coordinator, session=session, name=name + ".reduction",
++            tail_runtime=tail_runtime).functional(session=session)
+         self.layers = [PreparedLayer(index, layer, text, pool, metadata, self.reduce, self.reduction_dtype, mode=mode, tokens=tokens,
+             session=session, workspace=workspace, name=f"{name}.layer{index}", examples=examples)
+             for index, layer in enumerate(weights.layers)]
+diff --git a/hyperflare_recipes/recipes/inkling2/dspark.py b/hyperflare_recipes/recipes/inkling2/dspark.py
+index f56a1497..1fdf08fa 100644
+--- a/hyperflare_recipes/recipes/inkling2/dspark.py
++++ b/hyperflare_recipes/recipes/inkling2/dspark.py
+@@ -190,7 +190,7 @@ class DraftLayer:
+             runtime=runtime, coordinator=coordinator, session=session, name=name + ".attention", workspace=workspace)
+         s = scratch.mlp
+         self.mlp = PreparedMLP(scratch.hidden, weights.mlp, s.gate_up, s.intermediate, s.output,
+-            session=session, name=name + ".mlp", workspace=workspace, activation_mode="quantized",
++            session=session, name=name + ".mlp", workspace=workspace, activation_mode="auto",
+             round_silu=False).functional(session=session)
+         self.reduce = PreparedAllReduce(s.output, scratch.hidden, runtime=runtime, coordinator=coordinator,
+             session=session, name=name + ".mlp.reduce").functional(session=session)
+diff --git a/hyperflare_recipes/recipes/inkling2/dspark_weights.py b/hyperflare_recipes/recipes/inkling2/dspark_weights.py
+index 309eeb63..28c50c90 100644
+--- a/hyperflare_recipes/recipes/inkling2/dspark_weights.py
++++ b/hyperflare_recipes/recipes/inkling2/dspark_weights.py
+@@ -6,10 +6,13 @@
+ from dataclasses import dataclass
+ from functools import cached_property
+ import json
++import os
+ from pathlib import Path
+ 
+ import torch
+ 
++from ignition.preparation.persistent import persistent_zeros
++
+ from hyperflare_recipes.components.weights import DirectWeightLoader, MLPWeights
+ from ignition.preparation.checkpoint import IndexedCheckpoint, _read_header
+ from ignition.preparation.persistent import persistent_copy, persistent_empty
+@@ -133,6 +136,12 @@ class DraftWeights:
+         q_rows = shard.partition(d.heads * d.head_dim, alignment=d.head_dim)
+         kv_rows = shard.partition(d.kv_heads * d.head_dim, alignment=d.head_dim)
+         intermediate = shard.partition(d.text["intermediate_size"], alignment=32)
++        head_plan = q_runs = kv_runs = None
++        if getattr(d, "checkpoint_kv_heads", 0):
++            from .small_exl3_weights import HeadPlan
++            head_plan = HeadPlan(d, shard.partition(d.heads), shard.partition(d.kv_heads))
++            q_runs = tuple((a * d.head_dim, b * d.head_dim) for a, b in head_plan.q_runs)
++            kv_runs = tuple((a * d.head_dim, b * d.head_dim) for a, b in head_plan.kv_runs)
+         with DraftWeightLoader(manifest, device, progress=progress, progress_label="Load DSpark weights") as loader:
+             loader.quantization
+ 
+@@ -146,14 +155,36 @@ class DraftWeights:
+             for index in range(d.layers):
+                 prefix = f"layers.{index}"
+                 attention = prefix + ".self_attn."
+-                qkv = loader.load_linear_group(tuple(attention + role + "_proj" for role in ("q", "k", "v")),
+-                    row_ranges=(q_rows, kv_rows, kv_rows))
+-                context = loader.load_linear_group(tuple(attention + role + "_proj_ctx" for role in ("k", "v")),
+-                    row_ranges=(kv_rows, kv_rows))
+-                output = loader.load_linear(attention + "o_proj", columns=q_rows)
+-                mlp = MLPWeights(loader.load_linear_group(tuple(prefix + ".mlp." + role + "_proj" for role in ("gate", "up")),
+-                    row_ranges=(intermediate, intermediate)),
+-                    loader.load_linear(prefix + ".mlp.down_proj", columns=intermediate))
++                if head_plan is None:
++                    qkv = loader.load_linear_group(tuple(attention + role + "_proj" for role in ("q", "k", "v")),
++                        row_ranges=(q_rows, kv_rows, kv_rows))
++                    context = loader.load_linear_group(tuple(attention + role + "_proj_ctx" for role in ("k", "v")),
++                        row_ranges=(kv_rows, kv_rows))
++                    output = loader.load_linear(attention + "o_proj", columns=q_rows)
++                else:   # TP head padding (small_exl3_weights.HeadPlan): real rows + copies, zero output columns
++                    qkv = loader.load_linear_group(
++                        (attention + "q_proj",) * len(q_runs) + (attention + "k_proj",) * len(kv_runs)
++                        + (attention + "v_proj",) * len(kv_runs), row_ranges=(*q_runs, *kv_runs, *kv_runs))
++                    context = loader.load_linear_group(
++                        (attention + "k_proj_ctx",) * len(kv_runs) + (attention + "v_proj_ctx",) * len(kv_runs),
++                        row_ranges=(*kv_runs, *kv_runs))
++                    real = head_plan.real_q_heads * d.head_dim
++                    output = persistent_zeros((hidden, q_rows[1] - q_rows[0]), dtype=torch.bfloat16, device=device)
++                    if real:
++                        output[:, :real].copy_(loader.load_linear(attention + "o_proj",
++                            columns=(q_rows[0], q_rows[0] + real), temporary=True))
++                mlp_quant = os.environ.get("FLARE_INKLING2_DRAFT_MLP_QUANT", "").strip().lower()
++                if mlp_quant not in ("", "bf16", "mxfp8", "nvfp4"):
++                    raise ValueError(f"unsupported FLARE_INKLING2_DRAFT_MLP_QUANT: {mlp_quant!r}")
++                quant_bf16_mlp = mlp_quant in ("mxfp8", "nvfp4") and not loader.quantization
++                gate_up = loader.load_linear_group(tuple(prefix + ".mlp." + role + "_proj" for role in ("gate", "up")),
++                    row_ranges=(intermediate, intermediate), temporary=quant_bf16_mlp)
++                down = loader.load_linear(prefix + ".mlp.down_proj", columns=intermediate, temporary=quant_bf16_mlp)
++                if quant_bf16_mlp:
++                    from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
++                    qfn = {"mxfp8": mxfp8_draft_head, "nvfp4": nvfp4_draft_head}[mlp_quant]
++                    gate_up, down = qfn(gate_up), qfn(down)
++                mlp = MLPWeights(gate_up, down)
+                 norms = [vector(attention + name + ".weight", d.head_dim)
+                          for name in ("q_norm", "k_norm", "k_norm_ctx")]
+                 norms += [vector(prefix + "." + name + ".weight", hidden)
+diff --git a/hyperflare_recipes/recipes/inkling2/recipe.py b/hyperflare_recipes/recipes/inkling2/recipe.py
+index c1105cf9..f9717858 100644
+--- a/hyperflare_recipes/recipes/inkling2/recipe.py
++++ b/hyperflare_recipes/recipes/inkling2/recipe.py
+@@ -86,3 +86,19 @@ MINI_RECIPE = replace(RECIPE, name="inkling2_mini", served_model_name="inkling-2
+         stored_bytes=19_525_870_752, device_bytes=20_263_810_112, draft_bytes=737_939_360),),
+     ranks=MappingProxyType({1: RankCosts(107_347_968, 2_621_440, 3 << 30)}),
+     plain_ranks=MappingProxyType({1: RankCosts(98_435_072, 2_097_152, 3 << 30)}))
++
++
++# Inkling-2-Small with EXL3 (MUL1) routed experts at TP3 (small_exl3_weights.py, exl3_experts.py): BF16 everything
++# else, KV heads padded 8 -> 9 (and query heads 48 -> 54) by the checkpoint view's inkling2_exl3.tp_pad_world = 3.
++# Rank costs scale the TP4 NVFP4 entry by the 3/2 KV heads per rank; the export measures the real allocation.
++EXL3_RECIPE = replace(RECIPE, name="inkling2_exl3", served_model_name="Inkling-2-Small",
++    parameters=replace(RECIPE.parameters,
++        draft_quantization=DraftQuantizationParameters(
++            draft_head_choices=("nvfp4", "mxfp8"),
++            markov_head_choices=("nvfp4",),
++        )),
++    checkpoints=(Checkpoint(alias="inkling-2-small-exl3", repository="mel-bw/Inkling-2-Small-EXL3-3.17bpw",
++        revision="local", architecture="Inkling2ForConditionalGeneration", stored_bytes=247_111_520_256,
++        device_bytes=247_600_000_000, expansion_bytes=0, draft_bytes=3_423_429_800),),
++    ranks=MappingProxyType({3: RankCosts(46_940_160, 983_040, 5 << 30)}),
++    plain_ranks=MappingProxyType({3: RankCosts(40_402_944, 786_432, 5 << 30)}))
+diff --git a/hyperflare_recipes/recipes/inkling2/weights.py b/hyperflare_recipes/recipes/inkling2/weights.py
+index c74ed6da..574b6ef9 100644
+--- a/hyperflare_recipes/recipes/inkling2/weights.py
++++ b/hyperflare_recipes/recipes/inkling2/weights.py
+@@ -73,7 +73,10 @@ class ModelWeights:
+              draft_head_quantization=None, markov_head_quantization=None):
+         before = torch.cuda.memory_allocated(device)
+         loader_type = InklingWeightLoader
+-        if "model.llm.embed.weight" in manifest.tensors:
++        from .small_exl3_weights import SmallExl3WeightLoader, is_exl3_checkpoint
++        if is_exl3_checkpoint(manifest.tensors):          # native names like Mini's, so test before Mini
++            loader_type = SmallExl3WeightLoader
++        elif "model.llm.embed.weight" in manifest.tensors:
+             from .mini_weights import MiniWeightLoader
+             loader_type = MiniWeightLoader
+         with loader_type(manifest, device, shard=shard, progress=progress, vision=vision) as loader:
+diff --git a/hyperflare_recipes/recipes/inkling2/exl3_experts.py b/hyperflare_recipes/recipes/inkling2/exl3_experts.py
+new file mode 100644
+index 00000000..5112b19e
+--- /dev/null
++++ b/hyperflare_recipes/recipes/inkling2/exl3_experts.py
+@@ -0,0 +1,316 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
++# SPDX-License-Identifier: Apache-2.0
++
++"""Inkling-2-Small routed experts on EXL3 (MUL1) weights: loading, rank slicing, and the routed-expert call.
++
++Decode/verify (rows <= 64): persistent flat TMA kernel (``kernels/xmoe_flat``: ``xmoe_decode_prep`` + single-launch
++``exl3_moe_transfer_kernel`` / ``exl3_moe_flat_kernel`` with ``ACT_INKLING2``, K=3 & K=4 MUL1, caller-owned
++persistent lock buffers).
++Prefill (rows > 64): decode-once grouped GEMM pipeline (``kernels/xmoe_do/do_gemm.cu``).
++Every persistent buffer is allocated in Flare core storage before graph capture.
++"""
++
++from __future__ import annotations
++
++import os
++from dataclasses import dataclass
++from functools import cache
++from pathlib import Path
++
++import torch
++
++KERNELS_DO = Path(__file__).resolve().parent / "kernels" / "xmoe_do"
++KERNELS_FLAT = Path(__file__).resolve().parent / "kernels" / "xmoe_flat"
++HIDDEN = 4608
++INTERMEDIATE = 2304
++EXPERTS = 384
++TOP_K = 8
++JOB_ROWS = 128
++ACT_INKLING2 = 5          # SiTU with the gate 4 / up 25 softcaps
++CODEBOOK_MUL1 = 2
++MATRICES = ("w1", "w3", "w2")
++PARTS = ("trellis", "suh", "svh")
++CHUNK_TOKENS = int(os.environ.get("FLARE_INKLING2_EXL3_CHUNK", "4096"))
++STAGING_EXPERTS = 64
++FLAT_MAX_ROWS = int(os.environ.get("FLARE_INKLING2_EXL3_FLAT_MAX", "64"))
++PREFILL_FP8 = os.environ.get("FLARE_INKLING2_EXL3_PREFILL_FP8", "1") != "0"
++
++
++@cache
++def extension():
++    """Build/load the decode-once kernel through the shared recipe builder (sm_120a, digest-named)."""
++    from hyperflare_recipes.recipes.deepseek41.brrr import _cuext
++
++    digest = sorted(p for p in KERNELS_DO.rglob("*") if p.suffix in (".cu", ".cuh", ".h", ".cpp"))
++    return _cuext().build("ink2_xmoe_do", [KERNELS_DO / "do_gemm.cu"], digest,
++                          extra_cuda_cflags=("--use_fast_math", "-lineinfo", f"-I{KERNELS_DO / 'xmoe'}",
++                                             f"-I{KERNELS_DO / 'xmoe' / 'quant'}"),
++                          extra_cflags=("-O3",))
++
++
++@cache
++def flat_extension():
++    """Build/load the persistent flat/bulk decode MoE extension (K=3 & K=4 MUL1, ACT_INKLING2)."""
++    from hyperflare_recipes.recipes.deepseek41.brrr import _cuext
++
++    q = KERNELS_FLAT / "quant"
++    srcs = [KERNELS_FLAT / "bindings.cpp", q / "exl3_moe.cu", q / "exl3_devctx.cu", q / "exl3_prep.cu",
++            q / "exl3_moe_transfer.cu", q / "comp_units" / "exl3_moe_inst_k3_cb2.cu",
++            q / "comp_units" / "exl3_moe_inst_k4_cb2.cu"]
++    digest = sorted(p for p in KERNELS_FLAT.rglob("*") if p.suffix in (".cu", ".cuh", ".cpp", ".h"))
++    return _cuext().build("ink2_xmoe_flat", srcs, digest,
++                          extra_cuda_cflags=("--use_fast_math", "-lineinfo"), extra_cflags=("-O3",))
++
++
++@dataclass
++class Inkling2Exl3Experts:
++    """One layer's EXL3 routed experts on one rank (``LayerWeights.experts`` of an EXL3 checkpoint)."""
++
++    banks: dict
++    pointers: dict
++    bits: int
++
++    @property
++    def num_experts(self) -> int:
++        return self.banks["w1.trellis"].shape[0]
++
++    @property
++    def local_intermediate(self) -> int:
++        return self.banks["w1.svh"].shape[1]
++
++
++def load_exl3_experts(loader, layer_index, *, shard):
++    """Load one layer's 384 routed experts as stacked, rank-sliced banks."""
++    from ignition.preparation.persistent import persistent_copy, persistent_empty
++
++    i0, i1 = shard.partition(INTERMEDIATE, alignment=128)
++    t0, t1 = i0 // 16, i1 // 16
++    local = i1 - i0
++    prefix = f"model.llm.layers.{layer_index}.mlp.experts"
++    src, device = loader._sources, loader.device
++    bits = src[f"{prefix}.0.w1.trellis"].shape[-1] // 16
++    if bits not in (2, 3, 4, 5, 6, 7, 8):
++        raise ValueError(f"layer {layer_index}: unsupported EXL3 bitrate {bits}")
++    w = 16 * bits
++    shapes = {"w1.trellis": (EXPERTS, HIDDEN // 16, local // 16, w), "w3.trellis": (EXPERTS, HIDDEN // 16, local // 16, w),
++              "w2.trellis": (EXPERTS, local // 16, HIDDEN // 16, w),
++              "w1.suh": (EXPERTS, HIDDEN), "w3.suh": (EXPERTS, HIDDEN), "w2.suh": (EXPERTS, local),
++              "w1.svh": (EXPERTS, local), "w3.svh": (EXPERTS, local), "w2.svh": (EXPERTS, HIDDEN)}
++    banks = {key: persistent_empty(shape, torch.int16 if key.endswith("trellis") else torch.float16, device)
++             for key, shape in shapes.items()}
++    # w1/w3 take a column slice of each [H/16, I/16, 16K] trellis: as a source view that is H/16 strided runs of a few
++    # KB per expert, so read each expert's whole contiguous tensor into a VRAM staging chunk and slice on the device.
++    staging = {m: torch.empty((STAGING_EXPERTS, HIDDEN // 16, INTERMEDIATE // 16, w), dtype=torch.int16, device=device)
++               for m in ("w1", "w3")}
++    for start in range(0, EXPERTS, STAGING_EXPERTS):
++        stop = min(EXPERTS, start + STAGING_EXPERTS)
++        for expert in range(start, stop):
++            for matrix in MATRICES:
++                name = f"{prefix}.{expert}.{matrix}"
++                if f"{name}.mul1" not in src:
++                    raise ValueError(f"{name}: expected the EXL3 MUL1 codebook marker")
++                trellis = src[f"{name}.trellis"]
++                if trellis.shape[-1] != w:
++                    raise ValueError(f"layer {layer_index}: mixed EXL3 bitrates in one layer ({name})")
++                suh, svh = src[f"{name}.suh"], src[f"{name}.svh"]
++                if matrix in ("w1", "w3"):
++                    loader._copy(staging[matrix][expert - start], trellis)
++                    svh = svh[i0:i1]
++                else:
++                    loader._copy(banks["w2.trellis"][expert], trellis[t0:t1])
++                    suh = suh[i0:i1]
++                loader._copy(banks[f"{matrix}.suh"][expert], suh)
++                loader._copy(banks[f"{matrix}.svh"][expert], svh)
++        loader._session.flush()
++        for matrix in ("w1", "w3"):
++            banks[f"{matrix}.trellis"][start:stop].copy_(staging[matrix][:stop - start, :, t0:t1, :])
++    torch.cuda.synchronize(device)
++    staging.clear()
++    pointers = {}
++    for key, tensor in banks.items():
++        step = tensor.stride(0) * tensor.element_size()
++        pointers[key] = persistent_copy((torch.arange(EXPERTS, dtype=torch.int64) * step + tensor.data_ptr()).to(device))
++    return Inkling2Exl3Experts(banks, pointers, bits)
++
++
++# ---- per-device scratch (core storage, grown before capture; graphs run one at a time per rank) ----------------
++
++_SCRATCH: dict = {}
++_BANKS: list = []
++
++
++class _DoScratch:
++    """Per-device persistent scratch for the prefill decode-once pipeline."""
++
++    def __init__(self, device, routed, local, jobs):
++        from ignition.preparation.persistent import persistent_empty, persistent_zeros
++
++        self.routed, self.local, self.jobs = routed, local, jobs
++        self.fp8 = PREFILL_FP8
++        self.xg = persistent_empty((routed, HIDDEN), torch.float16, device)
++        self.xu = None if self.fp8 else persistent_empty((routed, HIDDEN), torch.float16, device)
++        self.cg = persistent_empty((routed, local), torch.float16, device)
++        self.cu = persistent_empty((routed, local), torch.float16, device)
++        if self.fp8:
++            self.act_fp8 = persistent_empty((routed, local), torch.uint8, device)
++            self.xg_sc = persistent_empty((HIDDEN // 256, routed), torch.float32, device)
++            self.xu_sc = persistent_empty((HIDDEN // 256, routed), torch.float32, device)
++            self.act_sc = persistent_empty((local // 256, routed), torch.float32, device)
++        else:
++            self.act_fp8 = self.xg_sc = self.xu_sc = self.act_sc = None
++        self.count = persistent_zeros((EXPERTS + 1,), torch.int32, device)
++        self.cursor = persistent_zeros((EXPERTS + 1,), torch.int32, device)
++        self.tok = persistent_empty((routed,), torch.int64, device)
++        self.wts = persistent_empty((routed,), torch.float16, device)
++        self.row_exp = persistent_empty((routed,), torch.int32, device)
++        self.inv = persistent_empty((routed,), torch.int64, device)
++        self.job_row0 = persistent_zeros((jobs,), torch.int32, device)
++        self.job_rows = persistent_zeros((jobs,), torch.int32, device)
++        self.job_exp = persistent_zeros((jobs,), torch.int64, device)
++
++
++class _FlatScratch:
++    """Per-device persistent scratch for the flat/bulk TMA decode kernel (rows <= FLAT_MAX_ROWS)."""
++
++    def __init__(self, device, max_rows, local):
++        from ignition.preparation.persistent import persistent_empty, persistent_zeros
++
++        pairs = max_rows * TOP_K
++        self.max_rows, self.local = max_rows, local
++        self.temp_g = persistent_empty((pairs, HIDDEN), torch.float16, device)
++        self.temp_u = persistent_empty((pairs, HIDDEN), torch.float16, device)
++        self.inter_g = persistent_empty((pairs, local), torch.float16, device)
++        self.inter_u = persistent_empty((pairs, local), torch.float16, device)
++        self.counts = persistent_zeros((EXPERTS + 1,), torch.int64, device)
++        self.counts_cold = persistent_zeros((EXPERTS + 1,), torch.int64, device)
++        self.tok_sorted = persistent_empty((pairs,), torch.int64, device)
++        self.wt_sorted = persistent_empty((pairs,), torch.float16, device)
++        self.x16 = persistent_empty((max_rows, HIDDEN), torch.float16, device)
++        self.acc = persistent_empty((max_rows, HIDDEN), torch.float32, device)
++
++
++_BANKS: list[Inkling2Exl3Experts] = []
++_SCRATCH: dict[tuple[int, int], _DoScratch] = {}
++_FLAT_SCRATCH: dict[tuple[int, int], _FlatScratch] = {}
++_FLAT_LOCKS: dict[int, torch.Tensor] = {}
++
++
++def _ensure_flat_locks(device):
++    if device.index in _FLAT_LOCKS:
++        return
++    from ignition.preparation.persistent import persistent_zeros
++
++    fext = flat_extension()
++    nbytes = int(fext.xmoe_lock_buffer_bytes())
++    buffers = persistent_zeros((2, (nbytes + 255) // 256 * 256), torch.uint8, device)
++    fext.xmoe_set_lock_buffers(device.index, buffers[0].data_ptr(), buffers[1].data_ptr())
++    _FLAT_LOCKS[device.index] = buffers
++
++
++def _flat_scratch(device, local):
++    key = (device.index, local)
++    fs = _FLAT_SCRATCH.get(key)
++    if fs is None:
++        fs = _FlatScratch(device, FLAT_MAX_ROWS, local)
++        _FLAT_SCRATCH[key] = fs
++    return fs
++
++
++def _scratch(device, tokens, local):
++    routed = min(tokens, CHUNK_TOKENS) * TOP_K
++    jobs = -(-routed // JOB_ROWS) + EXPERTS
++    key = (device.index, local)
++    s = _SCRATCH.get(key)
++    if s is None or s.routed < routed:
++        s = _DoScratch(device, routed, local, jobs)
++        _SCRATCH[key] = s
++    return s
++
++
++@torch.library.custom_op("flare::inkling2_exl3_moe", mutates_args=("out",))
++def inkling2_exl3_moe(handle: int, hidden: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor,
++                      out: torch.Tensor) -> None:
++    bank = _BANKS[handle]
++    tokens = hidden.shape[0]
++    p = bank.pointers
++    if tokens <= FLAT_MAX_ROWS:
++        fext = flat_extension()
++        fs = _FLAT_SCRATCH[(hidden.device.index, bank.local_intermediate)]
++        n = tokens * TOP_K
++        fext.xmoe_decode_prep(ids.contiguous(), weights.contiguous(), hidden.contiguous(), EXPERTS,
++                              fs.tok_sorted[:n], fs.wt_sorted[:n], fs.counts, fs.counts_cold,
++                              fs.x16[:tokens], fs.acc[:tokens])
++        fext.xmoe_set_flat_bulk(1)
++        fext.exl3_moe(
++            fs.x16[:tokens], fs.acc[:tokens], fs.counts, fs.tok_sorted[:n], fs.wt_sorted[:n],
++            fs.temp_g[:n].view(1, n, HIDDEN), fs.temp_u[:n].view(1, n, HIDDEN),
++            fs.inter_g[:n].view(1, n, bank.local_intermediate), fs.inter_u[:n].view(1, n, bank.local_intermediate),
++            ACT_INKLING2, bank.bits, bank.bits, bank.bits,
++            p["w1.trellis"], p["w1.suh"], p["w1.svh"],
++            p["w3.trellis"], p["w3.suh"], p["w3.svh"],
++            p["w2.trellis"], p["w2.suh"], p["w2.svh"],
++            False, True, False, True, False, True, 0.0, -1,
++        )
++        out.copy_(fs.acc[:tokens])
++        return
++    ext = extension()
++    s = _scratch(hidden.device, tokens, bank.local_intermediate)
++    x = hidden.contiguous() if s.fp8 else hidden.to(torch.float16).contiguous()
++    ids64 = ids.to(torch.int64).contiguous()
++    w32 = weights.to(torch.float32).contiguous()
++    for t0 in range(0, tokens, CHUNK_TOKENS):
++        t1 = min(t0 + CHUNK_TOKENS, tokens)
++        n = (t1 - t0) * TOP_K
++        tok, wts, row_exp, inv = s.tok[:n], s.wts[:n], s.row_exp[:n], s.inv[:n]
++        ext.build_jobs(ids64[t0:t1], w32[t0:t1], t0, EXPERTS, JOB_ROWS, s.count, s.cursor, tok, wts, row_exp, inv,
++                       s.job_row0, s.job_rows, s.job_exp)
++        if s.fp8:
++            ext.do_moe_fp8_gc(x, out[t0:t1], tok, inv, wts, row_exp, s.job_row0, s.job_rows, s.job_exp,
++                              p["w1.trellis"], p["w1.suh"], p["w1.svh"], p["w3.trellis"], p["w3.suh"], p["w3.svh"],
++                              p["w2.trellis"], p["w2.suh"], p["w2.svh"],
++                              s.xg, s.cg, s.cu, s.act_fp8, s.xg_sc, s.xu_sc, s.act_sc,
++                              bank.bits, CODEBOOK_MUL1, EXPERTS, TOP_K)
++        else:
++            ext.do_moe_gc(x, out[t0:t1], tok, inv, wts, row_exp, s.job_row0, s.job_rows, s.job_exp,
++                          p["w1.trellis"], p["w1.suh"], p["w1.svh"], p["w3.trellis"], p["w3.suh"], p["w3.svh"],
++                          p["w2.trellis"], p["w2.suh"], p["w2.svh"],
++                          s.xg, s.xu, s.cg, s.cu, bank.bits, CODEBOOK_MUL1, 0.0, ACT_INKLING2, EXPERTS, TOP_K)
++
++
++@inkling2_exl3_moe.register_fake
++def _inkling2_exl3_moe_fake(handle, hidden, ids, weights, out):
++    return None
++
++
++class PreparedInklingExl3Experts:
++    """Drop-in for ``PreparedRoutedExperts`` in the Inkling-2 decoder when the layer's experts are EXL3."""
++
++    plan = None
++
++    def __init__(self, source, experts: Inkling2Exl3Experts, ids, weights, output, *, session=None, name="",
++                 workspace=None, **_):
++        if source.shape[-1] != HIDDEN or output.shape != source.shape:
++            raise ValueError("EXL3 experts take [rows, 4608] activations and write [rows, 4608]")
++        if ids.shape[-1] != TOP_K:
++            raise ValueError("Inkling-2 EXL3 experts implement top-8 routing")
++        self.experts, self.output = experts, output
++        self.handle = len(_BANKS)
++        _BANKS.append(experts)
++        if source.shape[0] <= FLAT_MAX_ROWS:
++            flat_extension()
++            _ensure_flat_locks(source.device)
++            _flat_scratch(source.device, experts.local_intermediate)
++        else:
++            extension()
++            _scratch(source.device, source.shape[0], experts.local_intermediate)
++        self.output_layout = tuple(output.shape), output.dtype
++
++    def functional(self, *, session=None):
++        self.output = None
++        return self
++
++    def __call__(self, normalized, ids, weights, **_):
++        shape, dtype = self.output_layout
++        out = self.output if self.output is not None else torch.empty(shape, dtype=dtype, device=normalized.device)
++        inkling2_exl3_moe(self.handle, normalized, ids, weights, out)
++        return out
+diff --git a/hyperflare_recipes/recipes/inkling2/small_exl3_weights.py b/hyperflare_recipes/recipes/inkling2/small_exl3_weights.py
+new file mode 100644
+index 00000000..52ca0531
+--- /dev/null
++++ b/hyperflare_recipes/recipes/inkling2/small_exl3_weights.py
+@@ -0,0 +1,172 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
++# SPDX-License-Identifier: Apache-2.0
++
++"""Inkling-2-Small from an EXL3 (MUL1) expert checkpoint with native `model.llm` names, at any TP size.
++
++The checkpoint stores BF16 attention/convolution/router/norm tensors under Thinking Machines' native names (the same
++table Mini uses, `mini_weights.checkpoint_aliases`) and each routed expert as EXL3 MUL1 trellis tensors
++(`model.llm.layers.N.mlp.experts.E.{w1,w3,w2}.{trellis,suh,svh,mul1}`).
++
++TP head padding (`inkling2_exl3.tp_pad_world`, see config.py): when the world size does not divide the 8 KV heads, the
++config presents the next KV multiple (TP3: 9 KV / 54 query heads). A rank whose head range reaches past the
++checkpoint loads the real rows plus copies of the last KV head and of that head's query heads, and zero columns of
++the output projection for the copied query heads. The copies keep every L2 clip / value norm finite; the zero
++columns make them contribute nothing, so the padded model computes the checkpoint's function (as the vLLM build's
++`tp_pad.py`, which the EXL3 checkpoint was validated with).
++"""
++
++from __future__ import annotations
++
++import torch
++
++from ignition.preparation.persistent import persistent_copy, persistent_zeros
++
++from .attention import attention_weights
++from .config import TEXT_PREFIX
++from .mini_weights import checkpoint_aliases, vision_checkpoint_aliases
++from .weights import InklingWeightLoader, LayerWeights, scaled_query
++
++EXL3_MARKER = "model.llm.layers.0.mlp.experts.0.w1.trellis"
++
++
++def is_exl3_checkpoint(tensors) -> bool:
++    return EXL3_MARKER in tensors
++
++
++def _runs(sources):
++    """Contiguous runs (start, stop) of a list of checkpoint head indices, in order."""
++    runs = []
++    for h in sources:
++        if runs and runs[-1][1] == h:
++            runs[-1][1] = h + 1
++        else:
++            runs.append([h, h + 1])
++    return [tuple(r) for r in runs]
++
++
++class HeadPlan:
++    """Checkpoint heads behind one rank's padded query/KV head ranges."""
++
++    def __init__(self, text, q_range, kv_range):
++        self.q0, self.q1 = q_range
++        self.k0, self.k1 = kv_range
++        self.real_q = text.checkpoint_heads or text.heads
++        self.real_kv = text.checkpoint_kv_heads or text.kv_heads
++        self.group = self.real_q // self.real_kv
++
++    def q_source(self, p):
++        return p if p < self.real_q else self.real_q - self.group + (p - self.real_q) % self.group
++
++    def kv_source(self, p):
++        return p if p < self.real_kv else self.real_kv - 1
++
++    @property
++    def q_runs(self):
++        return _runs([self.q_source(p) for p in range(self.q0, self.q1)])
++
++    @property
++    def kv_runs(self):
++        return _runs([self.kv_source(p) for p in range(self.k0, self.k1)])
++
++    @property
++    def real_q_heads(self):
++        """Query heads of this rank that exist in the checkpoint (the rest are padding copies)."""
++        return max(0, min(self.q1, self.real_q) - self.q0)
++
++
++class SmallExl3WeightLoader(InklingWeightLoader):
++    """Native-name aliases, TP head padding and EXL3 routed experts for Inkling-2-Small."""
++
++    def __enter__(self):
++        super().__enter__()
++        try:
++            for alias, source in checkpoint_aliases(self.config.text).items():
++                self._sources[alias] = self._sources[source]
++            if self.vision:
++                for alias, source in vision_checkpoint_aliases(self._sources).items():
++                    self._sources[alias] = self._sources[source]
++        except BaseException:
++            import sys
++            self.__exit__(*sys.exc_info())
++            raise
++        return self
++
++    def _selected_names(self):
++        return {name for name in super()._selected_names() if self.vision or name.startswith("model.llm.")}
++
++    @property
++    def quantization(self):
++        return {}  # EXL3 experts load through exl3_experts; everything else is plain BF16/FP32
++
++    # -- padded per-head loads -------------------------------------------------------------------------------------
++    def _rows(self, prefix, runs, per, *, temporary):
++        """One projection's rows for the given checkpoint head runs (concatenated in order)."""
++        return self.load_linear_group((prefix,) * len(runs), row_ranges=tuple((a * per, b * per) for a, b in runs),
++                                      temporary=temporary)
++
++    def _tensor_runs(self, name, runs, per, *, dim=0, temporary=False):
++        parts = []
++        for a, b in runs:
++            extent = slice(a * per, b * per) if dim == 0 else (slice(None), slice(a * per, b * per))
++            parts.append(self.load_tensor(name, extent=extent, temporary=True))
++        if len(parts) == 1 and not temporary:
++            return persistent_copy(parts[0])
++        joined = torch.cat(parts, dim=dim)
++        return joined if temporary else persistent_copy(joined)
++
++    def _output_columns(self, prefix, plan, dim):
++        """Output projection columns of this rank's query heads; padded heads get zero columns."""
++        real = plan.real_q_heads
++        source = self._sources[prefix + ".weight"]
++        out = persistent_zeros((source.shape[0], (plan.q1 - plan.q0) * dim), dtype=source.dtype, device=self.device)
++        if real:
++            out[:, :real * dim].copy_(self.load_linear(prefix, columns=(plan.q0 * dim, (plan.q0 + real) * dim),
++                                                       temporary=True))
++        return out
++
++    def load_layer(self, index):
++        from .exl3_experts import load_exl3_experts
++
++        c, s = self.config.text, self.shard
++        prefix = f"{TEXT_PREFIX}.layers.{index}"
++        a = prefix + ".self_attn"
++        plan = HeadPlan(c, s.partition(c.heads), s.partition(c.kv_heads))
++        q_runs, kv_runs = plan.q_runs, plan.kv_runs
++        placed = {}
++        for role, name, per, runs in (("query", "q_proj", c.head_dim, q_runs),
++                                      ("output_gate", "gate_proj", c.head_dim, q_runs),
++                                      ("key", "k_proj", c.head_dim, kv_runs),
++                                      ("value", "v_proj", c.head_dim, kv_runs),
++                                      ("relative_query", "r_proj", c.relative_width, q_runs),
++                                      ("sink", "sink_proj", 1, q_runs)):
++            placed[role] = self._rows(a + "." + name, runs, per, temporary=True)
++        placed["output"] = self._output_columns(a + ".o_proj", plan, c.head_dim)
++        for role, name in (("query_clip_scale", "q_l2_clip.scale"), ("relative_clip_scale", "rel_l2_clip.scale")):
++            placed[role] = self._tensor_runs(a + "." + name, q_runs, 1)
++        placed["relative_projection"] = self.load_tensor(a + ".rel_logits_proj.proj")
++        if c.local(index):
++            for kind in ("key", "value"):
++                n = "k" if kind == "key" else "v"
++                placed[kind + "_convolution"] = self._tensor_runs(a + f".{n}_sconv.conv1d.weight", kv_runs,
++                                                                  c.head_dim)
++            norms = (self.load_tensor(prefix + ".input_layernorm.weight"),)
++        else:
++            for kind in ("key", "value"):
++                n = "k" if kind == "key" else "v"
++                placed[kind + "_convolution_static"] = self._tensor_runs(
++                    a + f".{n}_sconv.static_weight", kv_runs, c.head_dim, dim=1)
++                placed[kind + "_convolution_dynamic"] = self._tensor_runs(
++                    a + f".{n}_sconv.weight_proj", kv_runs, c.convolution_width, temporary=True)
++            norms = tuple(self.load_tensor(prefix + f".{n}_input_layernorm.weight") for n in ("q", "k", "v"))
++        attention = attention_weights(placed, local=c.local(index), heads=plan.q1 - plan.q0,
++                                      kv_heads=plan.k1 - plan.k0, dim=c.head_dim, width=c.convolution_width,
++                                      separate_inputs=False)
++        attention_query = None if index == 0 else scaled_query(
++            self.load_tensor(prefix + ".attention_input.query"), c.hidden)
++        return LayerWeights(attention, load_exl3_experts(self, index, shard=s),
++            self.load_tensor(prefix + ".mlp.gate.weight"),
++            self.load_tensor(prefix + ".mlp.gate.e_score_correction_bias"),
++            self.load_tensor(prefix + ".post_attention_convolution.conv1d.weight"),
++            self.load_tensor(prefix + ".post_mlp_convolution.conv1d.weight"), norms,
++            self.load_tensor(prefix + ".post_attention_layernorm.weight"), attention_query,
++            scaled_query(self.load_tensor(prefix + ".mlp_input.query"), c.hidden))

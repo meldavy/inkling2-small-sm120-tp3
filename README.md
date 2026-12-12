@@ -1,10 +1,49 @@
 # Inkling-2-Small on 3× RTX PRO 6000 (sm120) at TP3
 
-Patches and a launch script for serving [mel-bw/Inkling-2-Small-EXL3-3.17bpw](https://huggingface.co/mel-bw/Inkling-2-Small-EXL3-3.17bpw) with vLLM on three 96 GB Blackwell workstation cards. Text and image input are supported.
+Patches and launch scripts for serving [mel-bw/Inkling-2-Small-EXL3-3.17bpw](https://huggingface.co/mel-bw/Inkling-2-Small-EXL3-3.17bpw) on three 96 GB Blackwell workstation cards with **NVIDIA Hyperflare** (text + DSpark, recommended) or **vLLM** (text + vision).
 
-Tested on 3× RTX PRO 6000 Blackwell Max-Q (250 W, PCIe Gen4 x16, no P2P), Ampere Altra (aarch64, 2.2 GHz), CUDA 13.0, Python 3.12.
+## Hyperflare
 
-## Performance (no speculative decoding; see [DSpark](#dspark-speculative-decoding-work-in-progress))
+Tested on 3× RTX PRO 6000 Blackwell Max-Q (250/255/280 W, PCIe Gen5 x16, P2P enabled), AMD EPYC 8325P, driver 620.70.10, CUDA 13.5, Python 3.12. Exported text-only (`--language-model-only`), max concurrency 4, prefill chunk 4096, FP8 KV cache, 1,048,576-token context, DSpark adaptive verification.
+
+| | Hyperflare (FP8 KV + DSpark) |
+|---|---|
+| Prefill, 8k-token prompt | 8,009–8,431 tok/s |
+| Prefill, 32k-token prompt | 8,135–8,170 tok/s |
+| Decode, c=1 (4-prompt mean) | 207.8 tok/s (`12.70 ms`/round, 2.59 tok/round) |
+| Decode, c=4 total | 484.5 tok/s |
+| KV cache capacity | 1,856,768 tokens (40.5 GiB VRAM + 13.4 GiB host prefix cache) |
+| Startup time | ~28 s (235.0 GiB weights in 21.1 s) |
+
+Base versions and patches:
+
+| Component | Base | Patches |
+|---|---|---|
+| Hyperflare runtime / Ignition | [AzallazA/hyperflare-inference](https://github.com/AzallazA/hyperflare-inference) `v0.5.0-tp3-20261201` | none (point `flashinfer-python` in `pyproject.toml` to local `../flashinfer`) |
+| FlashInfer / `b12x` | [AzallazA/flashinfer](https://github.com/AzallazA/flashinfer) `tp3-20261201` | none |
+| Recipes | [local-inference-lab/hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes) `39c157a4` + `hyperflare-recipes-tp3-20261201.patch` from [AzallazA/RTX-PRO-6000-TP3-Inference-Recipes](https://github.com/AzallazA/RTX-PRO-6000-TP3-Inference-Recipes) | `patches/hyperflare/hyperflare-recipes-inkling2-exl3-tp3.diff` |
+| Decode EXL3 MoE kernel | `deepseek41/exl3/kernels/xmoe` (diffbot `xmoe_bulk` + turboderp ExLlamaV3, already in patched `hyperflare-recipes`) | copy to `recipes/inkling2/kernels/xmoe_flat` and apply `patches/hyperflare/xmoe-flat-inkling2.diff` |
+| Prefill EXL3 MoE kernel | diffbot `xmoe_do` + [`do_gemm.diff`](https://github.com/meldavy/dsv41f-1017-sm120-tp3/blob/main/patches/kernel/do_gemm.diff) + `patches/kernel/xmoe-hadamard_inner-inkling2-activation.diff` | place in `recipes/inkling2/kernels/xmoe_do` and apply `patches/hyperflare/xmoe-do-fp8-prefill.diff` |
+
+What `patches/hyperflare/` adds:
+
+- **EXL3 TP3 recipe** (`inkling2_exl3`): loads MUL1 EXL3 experts sliced for TP3 with the same 8→9 KV / 48→54 query head padding as the vLLM path (`tp_pad_world: 3`), and uses `DmaAllReduce` for prefill reductions.
+- **Decode MoE (`xmoe_flat`)**: copies diffbot's `xmoe_bulk` persistent flat TMA kernel for `rows <= 64`, adding Inkling 2's soft-capped activation (`ACT_INKLING2`), K=4 MUL1 dequantization, padded `-1` sentinel routing, and `XMOE_FLAT_MAX_PAIRS=512`.
+- **Prefill MoE (`do_moe_fp8_gc`)**: extends diffbot's `do_gemm.cu` with fused BF16-input per-256-slab Hadamard FP8 E4M3 quantization (`k_gather_had3_bf16_fp8`, `k_guad_inkling2_fp8`) and `m16n8k32` E4M3 `do_gemm_fp8_slab_kernel` (`K=3` and `K=4`). Set `PREFILL_FP8=0` at export time to keep FP16 `do_moe_gc`.
+- **DSpark quantization**: enables `--draft-head-quantization nvfp4 --markov-head-quantization nvfp4` on `inkling2_exl3`, adds optional online MXFP8 quantization (`DRAFT_MLP_QUANT=mxfp8`) for the 5 DSpark MLP layers, and sets `activation_mode="auto"` on `DraftLayer.mlp` so `b12x` selects W8A16 at small batches and fused SwiGLU-down at larger batches. Target weights are unchanged.
+
+Export and serve (stage the Hyperflare directory with `flare-core`, `flashinfer`, `hyperflare-recipes`, `b12x-overlay`, and `flare-bin` per [AzallazA's TP3 export guide](https://github.com/AzallazA/RTX-PRO-6000-TP3-Inference-Recipes), apply the three patches above):
+
+```bash
+MODEL=/path/to/Inkling-2-Small-EXL3-3.17bpw FLARE_DIR=/path/to/ink2flare $REPO/scripts/hyperflare_export.sh
+FLARE=/path/to/flare $REPO/scripts/hyperflare_serve.sh
+```
+
+## vLLM
+
+Tested on 3× RTX PRO 6000 Blackwell Max-Q (250 W, PCIe Gen4 x16, no P2P), Ampere Altra (aarch64, 2.2 GHz), CUDA 13.0, Python 3.12. Text and image input are supported.
+
+### Performance (no speculative decoding; see [DSpark](#dspark-speculative-decoding-work-in-progress))
 
 Single stream, prefix caching on.
 
@@ -265,13 +304,15 @@ MODEL=/path/to/Inkling-2-Small-EXL3-3.17bpw SRC=$SRC $REPO/scripts/serve.sh
 
 ## Credits
 
-- [Thinking Machines](https://huggingface.co/thinkingmachines): Inkling 2 Small.
-- [vLLM](https://github.com/vllm-project/vllm): the serving engine, including its DSpark speculator, per-batch-size draft schedule, speculative short-conv metadata, breakable CUDA graphs and multimodal encoder attention. Inkling 2 support by WoosukKwon ([#67325](https://github.com/vllm-project/vllm/pull/67325)); Triton attention fallbacks for Inkling by m4xkushnir ([#51560](https://github.com/vllm-project/vllm/pull/51560)) and TheVerdman ([#55078](https://github.com/vllm-project/vllm/pull/55078)).
-- turboderp: [ExLlamaV3](https://github.com/turboderp-org/exllamav3) and its EXL3 cooperative MoE kernel.
-- diffbot: the decode-once EXL3 MoE kernel ([DeepSeek-V4.1-Flash recipe](https://huggingface.co/diffbot/DeepSeek-V4.1-Flash-EXL3-3bpw-2x-RTX-PRO-6000)).
-- [Local Inference Lab](https://github.com/local-inference-lab): the KK vLLM fork's TP3 head padding and [llm-inference-bench](https://github.com/local-inference-lab/llm-inference-bench) (Estonia, LAVD and hotel-lights benchmarks). JCartu and TheRez for the DSpark draft-count findings on RTX PRO 6000 that `SPEC_K=3` follows.
-- [FlashInfer](https://github.com/flashinfer-ai/flashinfer): kernels and NVLink all-reduce paths used by the vLLM PR.
-- NVIDIA [NCCL](https://github.com/NVIDIA/nccl): the LL protocol the host-mapped all-reduce follows.
-- DeepSeek's two-batch overlap and vLLM's dual-batch overlap: the idea behind the two-microbatch prefill overlap.
+- [Thinking Machines](https://huggingface.co/thinkingmachines): Inkling 2 Small and DSpark.
+- [NVIDIA](https://github.com/NVIDIA/hyperflare-inference): Hyperflare (`hyperflare-inference`), the Ignition preparation and graph compiler, and the FlashInfer / `b12x` SM120 kernels (NVFP4/MXFP8 blockscaled GEMM, fused SwiGLU-down, `DmaAllReduce`).
+- [AzallazA (BoxTops)](https://github.com/AzallazA/RTX-PRO-6000-TP3-Inference-Recipes): the TP3 Hyperflare stack ([`AzallazA/hyperflare-inference`](https://github.com/AzallazA/hyperflare-inference) `v0.5.0-tp3-20261201`, [`AzallazA/flashinfer`](https://github.com/AzallazA/flashinfer) `tp3-20261201`, and the `hyperflare-recipes-tp3-20261201.patch` integrating `xmoe_bulk` and fused decode prep `exl3_prep.cu`).
+- [Local Inference Lab](https://github.com/local-inference-lab): [`hyperflare-recipes`](https://github.com/local-inference-lab/hyperflare-recipes) (base Inkling 2 Hyperflare recipe), [`flashinfer`](https://github.com/local-inference-lab/flashinfer), the KK vLLM fork's TP3 head padding, and [llm-inference-bench](https://github.com/local-inference-lab/llm-inference-bench) (Estonia, LAVD and hotel-lights benchmarks). JCartu and TheRez for the DSpark draft-count findings on RTX PRO 6000 that `SPEC_K=3` follows.
+- diffbot: the `xmoe_bulk` persistent flat TMA decode kernel and the `xmoe_do` decode-once grouped GEMM prefill kernel ([DeepSeek-V4.1-Flash recipe](https://huggingface.co/diffbot/DeepSeek-V4.1-Flash-EXL3-3bpw-2x-RTX-PRO-6000), MIT).
+- turboderp: [ExLlamaV3](https://github.com/turboderp-org/exllamav3), EXL3 quantization, MUL1 trellis codebook/dequantization, Hadamard transforms, and cooperative MoE kernel (MIT).
+- [vLLM](https://github.com/vllm-project/vllm): the vLLM serving engine, including its DSpark speculator, per-batch-size draft schedule, speculative short-conv metadata, breakable CUDA graphs and multimodal encoder attention. Inkling 2 support by WoosukKwon ([#67325](https://github.com/vllm-project/vllm/pull/67325)); Triton attention fallbacks for Inkling by m4xkushnir ([#51560](https://github.com/vllm-project/vllm/pull/51560)) and TheVerdman ([#55078](https://github.com/vllm-project/vllm/pull/55078)).
+- [FlashInfer](https://github.com/flashinfer-ai/flashinfer): kernels and NVLink all-reduce paths used by the vLLM PR and `b12x`.
+- NVIDIA [NCCL](https://github.com/NVIDIA/nccl): the LL protocol the vLLM host-mapped all-reduce follows.
+- DeepSeek's two-batch overlap and vLLM's dual-batch overlap: the idea behind the vLLM two-microbatch prefill overlap.
 
 Work is tracked in the Local Inference Lab Discord.

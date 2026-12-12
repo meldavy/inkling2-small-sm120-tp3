@@ -1,0 +1,415 @@
+--- a/do_gemm.cu
++++ b/do_gemm.cu
+@@ -11,6 +11,7 @@
+ // A must already be in the rotated (input-Hadamard) domain, as for the fused kernel; C is fp32, rotated output domain.
+ #include <cuda_fp16.h>
+ #include <cuda_bf16.h>
++#include <cuda_fp8.h>
+ #include <torch/extension.h>
+ #include <c10/cuda/CUDAStream.h>
+ #include <c10/cuda/CUDAGuard.h>
+@@ -444,10 +445,404 @@
+         cursor.data_ptr<int>(), tok.data_ptr<int64_t>(), (half*) wts.data_ptr(), row_exp.data_ptr<int>(), inv.data_ptr<int64_t>());
+ }
+ 
++
++// ---- Prefill FP8 (E4M3) decode-once grouped GEMM with fused per-256-slab Hadamard quantization ----
++#define INV_WSCALE_F (1.0f / 64.0f)
++
++__device__ __forceinline__ uint32_t cvt_f16x2_e4m3x2(uint32_t h2) {
++    uint16_t out;
++    asm volatile("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(out) : "r"(h2));
++    return (uint32_t)out;
++}
++
++__device__ __forceinline__ uint32_t cvt_f32x4_e4m3x4(float a, float b, float c, float d) {
++    uint16_t p0 = __nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3);
++    uint16_t p1 = __nv_cvt_float2_to_fp8x2(make_float2(c, d), __NV_SATFINITE, __NV_E4M3);
++    return (uint32_t)p0 | ((uint32_t)p1 << 16);
++}
++
++// Multiply FragB by 64.0f (exact exponent shift, zero mantissa loss; maps MUL1 [-3.45, +3.45] -> [-221, +221],
++// smallest nonzero 0.00677 -> 0.433 = 27x above E4M3 min normal) and repack 16x8 into m16n8k32 B operand.
++__device__ __forceinline__ uint32_t pack_fragb_to_e4m3_s64(const FragB& fb, int lane) {
++    const half2 s64 = __half2half2(__ushort_as_half(0x5400)); // 64.0h
++    const half2* fp = reinterpret_cast<const half2*>(&fb); half2 h0 = __hmul2(fp[0], s64);
++    half2 h1 = __hmul2(fp[1], s64);
++    uint32_t p0 = *reinterpret_cast<const uint32_t*>(&h0);
++    uint32_t p1 = *reinterpret_cast<const uint32_t*>(&h1);
++    uint32_t lo = cvt_f16x2_e4m3x2(p0);
++    uint32_t hi = cvt_f16x2_e4m3x2(p1);
++    int base = lane & ~3;
++    int g = lane & 3;
++    int s = base + ((g & 1) << 1);
++    uint32_t l0 = __shfl_sync(0xffffffff, lo, s);
++    uint32_t l1 = __shfl_sync(0xffffffff, lo, s + 1);
++    uint32_t hi0 = __shfl_sync(0xffffffff, hi, s);
++    uint32_t hi1 = __shfl_sync(0xffffffff, hi, s + 1);
++    return (g < 2) ? (l0 | (l1 << 16)) : (hi0 | (hi1 << 16));
++}
++
++__device__ __forceinline__ void ptx_mma_m16n8k32_e4m3(
++    const uint32_t a[4], uint32_t b0, uint32_t b1, FragC& frag_c)
++{
++    float* c = reinterpret_cast<float*>(&frag_c);
++    asm volatile(
++        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
++        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
++        : "=f"(c[0]), "=f"(c[1]), "=f"(c[2]), "=f"(c[3])
++        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
++          "r"(b0), "r"(b1),
++          "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3])
++    );
++}
++
++__device__ __forceinline__ void had4_bf16(const uint2 vb, const half4 s, float& h0, float& h1, float& h2, float& h3) {
++    __nv_bfloat162 b0 = *reinterpret_cast<const __nv_bfloat162*>(&vb.x);
++    __nv_bfloat162 b1 = *reinterpret_cast<const __nv_bfloat162*>(&vb.y);
++    float2 f0 = __bfloat1622float2(b0);
++    float2 f1 = __bfloat1622float2(b1);
++    float2 s0f = __half22float2(s.x);
++    float2 s1f = __half22float2(s.y);
++    float v0 = f0.x * s0f.x, v1 = f0.y * s0f.y;
++    float v2 = f1.x * s1f.x, v3 = f1.y * s1f.y;
++    float a0 = v0 + v1, d0 = v0 - v1, a1 = v2 + v3, d1 = v2 - v3;
++    h0 = a0 + a1; h1 = d0 + d1; h2 = a0 - a1; h3 = d0 - d1;
++}
++
++__device__ __forceinline__ void had4_f32(float v0, float v1, float v2, float v3,
++                                         float& h0, float& h1, float& h2, float& h3) {
++    float a0 = v0 + v1, d0 = v0 - v1, a1 = v2 + v3, d1 = v2 - v3;
++    h0 = a0 + a1; h1 = d0 + d1; h2 = a0 - a1; h3 = d0 - d1;
++}
++
++// Fused gather + input Hadamard-128 + per-256-block E4M3 quantize, reading BF16 x directly.
++// Each warp processes G=2 consecutive 128-blocks (= 256 elements = 1 SK=256 slab).
++// Scale layout: [hidden / 256, R_stride] fp32, pre-multiplied by INV_WSCALE_F (1/64).
++__global__ void k_gather_had3_bf16_fp8(
++    const __nv_bfloat16* __restrict__ x, const int64_t* __restrict__ tok, const int* __restrict__ row_exp,
++    const int64_t* __restrict__ suh_g, const int64_t* __restrict__ suh_u,
++    uint8_t* __restrict__ xg, uint8_t* __restrict__ xu,
++    float* __restrict__ xg_sc, float* __restrict__ xu_sc,
++    int R, int R_stride, int hidden, int n_exp)
++{
++    const int wpt = hidden / 256;
++    const int w = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
++    const int t = threadIdx.x & 31;
++    if (w >= R * wpt) return;
++    const int r = w / wpt, slab = w % wpt, off0 = slab * 2, e = row_exp[r];
++    if (e < 0 || e >= n_exp) return;
++
++    const __nv_bfloat16* src = x + tok[r] * hidden;
++    const half* pg = (const half*)suh_g[e];
++    const half* pu = (const half*)suh_u[e];
++
++    uint2 v[2];
++    half4 sg[2], su[2];
++    #pragma unroll
++    for (int i = 0; i < 2; ++i) {
++        v[i]  = ((const uint2*)(src + (off0 + i) * 128))[t];
++        sg[i] = ((const half4*)(pg  + (off0 + i) * 128))[t];
++        su[i] = ((const half4*)(pu  + (off0 + i) * 128))[t];
++    }
++
++    float g[2][4], u[2][4];
++    float amax_g = 1e-6f, amax_u = 1e-6f;
++    #pragma unroll
++    for (int i = 0; i < 2; ++i) {
++        had4_bf16(v[i], sg[i], g[i][0], g[i][1], g[i][2], g[i][3]);
++        had4_bf16(v[i], su[i], u[i][0], u[i][1], u[i][2], u[i][3]);
++        shuffle_had_f4x32(g[i][0], g[i][1], g[i][2], g[i][3], t);
++        shuffle_had_f4x32(u[i][0], u[i][1], u[i][2], u[i][3], t);
++        #pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            g[i][j] *= HSCALE;
++            u[i][j] *= HSCALE;
++            amax_g = fmaxf(amax_g, fabsf(g[i][j]));
++            amax_u = fmaxf(amax_u, fabsf(u[i][j]));
++        }
++    }
++    #pragma unroll
++    for (int o = 16; o > 0; o >>= 1) {
++        amax_g = fmaxf(amax_g, __shfl_xor_sync(0xffffffff, amax_g, o));
++        amax_u = fmaxf(amax_u, __shfl_xor_sync(0xffffffff, amax_u, o));
++    }
++    const float sc_g = amax_g * (1.0f / 448.0f);
++    const float sc_u = amax_u * (1.0f / 448.0f);
++    const float inv_g = 1.0f / sc_g;
++    const float inv_u = 1.0f / sc_u;
++    if (t == 0) {
++        xg_sc[(size_t)slab * R_stride + r] = sc_g * INV_WSCALE_F;
++        xu_sc[(size_t)slab * R_stride + r] = sc_u * INV_WSCALE_F;
++    }
++    #pragma unroll
++    for (int i = 0; i < 2; ++i) {
++        uint32_t qg = cvt_f32x4_e4m3x4(g[i][0] * inv_g, g[i][1] * inv_g, g[i][2] * inv_g, g[i][3] * inv_g);
++        uint32_t qu = cvt_f32x4_e4m3x4(u[i][0] * inv_u, u[i][1] * inv_u, u[i][2] * inv_u, u[i][3] * inv_u);
++        ((uint32_t*)(xg + (size_t)r * hidden + (off0 + i) * 128))[t] = qg;
++        ((uint32_t*)(xu + (size_t)r * hidden + (off0 + i) * 128))[t] = qu;
++    }
++}
++
++// Fused output Hadamard + ACT_INKLING2 + down input Hadamard + per-256-block E4M3 quantize.
++// Each warp processes 2 consecutive 128-blocks (= 256 elements = 1 SK=256 slab).
++__global__ void k_guad_inkling2_fp8(
++    const half* __restrict__ cg, const half* __restrict__ cu, const int* __restrict__ row_exp,
++    const int64_t* __restrict__ svh_g, const int64_t* __restrict__ svh_u, const int64_t* __restrict__ suh_d,
++    uint8_t* __restrict__ out_fp8, float* __restrict__ out_sc,
++    int R, int R_stride, int inter, int n_exp)
++{
++    const int wpt = inter / 256;
++    const int w = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
++    const int t = threadIdx.x & 31;
++    if (w >= R * wpt) return;
++    const int r = w / wpt, slab = w % wpt, off0 = slab * 2, e = row_exp[r];
++    if (e < 0 || e >= n_exp) return;
++
++    const half* pg_svh = (const half*)svh_g[e];
++    const half* pu_svh = (const half*)svh_u[e];
++    const half* pd_suh = (const half*)suh_d[e];
++
++    float d[2][4];
++    float amax = 1e-6f;
++    #pragma unroll
++    for (int i = 0; i < 2; ++i) {
++        const size_t off_elem = (off0 + i) * 128;
++        const size_t o = (size_t)r * inter + off_elem;
++        half4 vg = ((const half4*)(cg + o))[t];
++        half4 vu = ((const half4*)(cu + o))[t];
++        half4 sg = ((const half4*)(pg_svh + off_elem))[t];
++        half4 su = ((const half4*)(pu_svh + off_elem))[t];
++        half4 sd = ((const half4*)(pd_suh + off_elem))[t];
++
++        float2 gf0 = __half22float2(vg.x), gf1 = __half22float2(vg.y);
++        float2 uf0 = __half22float2(vu.x), uf1 = __half22float2(vu.y);
++        float g0, g1, g2, g3, u0, u1, u2, u3;
++        had4_f32(gf0.x, gf0.y, gf1.x, gf1.y, g0, g1, g2, g3);
++        had4_f32(uf0.x, uf0.y, uf1.x, uf1.y, u0, u1, u2, u3);
++        shuffle_had_f4x32(g0, g1, g2, g3, t);
++        shuffle_had_f4x32(u0, u1, u2, u3, t);
++
++        float2 sg0 = __half22float2(sg.x), sg1 = __half22float2(sg.y);
++        float2 su0 = __half22float2(su.x), su1 = __half22float2(su.y);
++        float2 sd0 = __half22float2(sd.x), sd1 = __half22float2(sd.y);
++
++        g0 *= HSCALE * sg0.x; g1 *= HSCALE * sg0.y; g2 *= HSCALE * sg1.x; g3 *= HSCALE * sg1.y;
++        u0 *= HSCALE * su0.x; u1 *= HSCALE * su0.y; u2 *= HSCALE * su1.x; u3 *= HSCALE * su1.y;
++
++        #define _INK_ACT(gv, uv) ((4.0f * tanhf((gv) * 0.25f) * (1.0f / (1.0f + __expf(-(gv))))) * (25.0f * tanhf((uv) * 0.04f)))
++        float y0 = _INK_ACT(g0, u0) * sd0.x;
++        float y1 = _INK_ACT(g1, u1) * sd0.y;
++        float y2 = _INK_ACT(g2, u2) * sd1.x;
++        float y3 = _INK_ACT(g3, u3) * sd1.y;
++        #undef _INK_ACT
++
++        had4_f32(y0, y1, y2, y3, d[i][0], d[i][1], d[i][2], d[i][3]);
++        shuffle_had_f4x32(d[i][0], d[i][1], d[i][2], d[i][3], t);
++        #pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            d[i][j] *= HSCALE;
++            amax = fmaxf(amax, fabsf(d[i][j]));
++        }
++    }
++    #pragma unroll
++    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, o));
++    const float sc = amax * (1.0f / 448.0f);
++    const float inv = 1.0f / sc;
++    if (t == 0) out_sc[(size_t)slab * R_stride + r] = sc * INV_WSCALE_F;
++    #pragma unroll
++    for (int i = 0; i < 2; ++i) {
++        uint32_t qd = cvt_f32x4_e4m3x4(d[i][0] * inv, d[i][1] * inv, d[i][2] * inv, d[i][3] * inv);
++        ((uint32_t*)(out_fp8 + (size_t)r * inter + (off0 + i) * 128))[t] = qd;
++    }
++}
++
++template <int bits, int cb, int SK, int MC, bool OUT_HALF>
++__global__ __launch_bounds__(256, 2)
++void do_gemm_fp8_slab_kernel(
++    const uint8_t* __restrict__ A, const float* __restrict__ a_scales, void* __restrict__ Cv,
++    const int* __restrict__ job_row0, const int* __restrict__ job_rows,
++    const int64_t* __restrict__ job_trellis, int K, int N, int R_stride)
++{
++    constexpr int KB32 = SK / 32;
++    constexpr int MCH = MC / 16;
++    constexpr int SKP = SK + 16;
++    const int job = blockIdx.y;
++    const int n_tile = blockIdx.x;
++    const int row0 = job_row0[job];
++    const int rows = job_rows[job];
++    if (rows <= 0) return;
++    const uint16_t* trellis = reinterpret_cast<const uint16_t*>(job_trellis[job]);
++    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
++    const int blocks_n = N / 16;
++    const int nb = n_tile * 8 + warp;
++    const int mch = (rows + 15) / 16;
++    const int slabs = K / SK;
++    float* C = (float*)Cv; half* Ch = (half*)Cv;
++
++    __shared__ __align__(16) uint8_t sa[2][16 * SKP];
++
++    FragC c[MCH][2];
++    #pragma unroll
++    for (int i = 0; i < MCH; ++i) { c[i][0] = {}; c[i][1] = {}; }
++
++    auto load_a = [&](int buf, int slab, int mc) {
++        constexpr int N16 = 16 * SK / 16;
++        #pragma unroll
++        for (int i = threadIdx.x; i < N16; i += 256) {
++            const int r = i / (SK / 16), c16 = i % (SK / 16);
++            const int grow = mc * 16 + r;
++            uint8_t* dst = &sa[buf][r * SKP + c16 * 16];
++            if (grow < rows) cp_async(dst, A + (size_t)(row0 + grow) * K + (size_t)slab * SK + c16 * 16);
++            else *reinterpret_cast<int4*>(dst) = make_int4(0, 0, 0, 0);
++        }
++        cp_async_fence();
++    };
++
++    uint32_t fb0[KB32][2], fb1[KB32][2];
++    int buf = 0;
++    load_a(0, 0, 0);
++    for (int s = 0; s < slabs; ++s) {
++        #pragma unroll
++        for (int kb = 0; kb < KB32; ++kb) {
++            const size_t kblk0 = (size_t)s * (KB32 * 2) + kb * 2;
++            const size_t kblk1 = kblk0 + 1;
++            FragB t00, t01, t10, t11;
++            dq_dispatch<bits, cb>(reinterpret_cast<const uint32_t*>(trellis + (kblk0 * blocks_n + nb) * 16 * bits), lane << 3, t00, t01);
++            dq_dispatch<bits, cb>(reinterpret_cast<const uint32_t*>(trellis + (kblk1 * blocks_n + nb) * 16 * bits), lane << 3, t10, t11);
++            fb0[kb][0] = pack_fragb_to_e4m3_s64(t00, lane);
++            fb0[kb][1] = pack_fragb_to_e4m3_s64(t10, lane);
++            fb1[kb][0] = pack_fragb_to_e4m3_s64(t01, lane);
++            fb1[kb][1] = pack_fragb_to_e4m3_s64(t11, lane);
++        }
++        const float* a_sc_s = a_scales + (size_t)s * R_stride + row0;
++        #pragma unroll
++        for (int mc = 0; mc < MCH; ++mc) {
++            if (mc >= mch) break;
++            int nmc = mc + 1, ns = s;
++            if (nmc >= mch) { nmc = 0; ns = s + 1; }
++            if (ns < slabs) load_a(buf ^ 1, ns, nmc); else cp_async_fence();
++            cp_async_wait<1>();
++            __syncthreads();
++            const int r = (lane % 8) + 8 * ((lane / 8) % 2);
++            FragC t0 = {}, t1 = {};
++            #pragma unroll
++            for (int kb = 0; kb < KB32; ++kb) {
++                uint32_t fa[4];
++                FragA* fap = reinterpret_cast<FragA*>(fa);
++                ldsm4(*fap, &sa[buf][r * SKP + kb * 32 + (lane / 16) * 16]);
++                ptx_mma_m16n8k32_e4m3(fa, fb0[kb][0], fb0[kb][1], t0);
++                ptx_mma_m16n8k32_e4m3(fa, fb1[kb][0], fb1[kb][1], t1);
++            }
++            __syncthreads();
++            buf ^= 1;
++            const int ra = mc * 16 + lane / 4, rb = ra + 8;
++            const float sa_a = (ra < rows) ? a_sc_s[ra] : 0.0f;
++            const float sa_b = (rb < rows) ? a_sc_s[rb] : 0.0f;
++            float* c0 = reinterpret_cast<float*>(&c[mc][0]);
++            float* c1 = reinterpret_cast<float*>(&c[mc][1]);
++            const float* p0 = reinterpret_cast<const float*>(&t0);
++            const float* p1 = reinterpret_cast<const float*>(&t1);
++            c0[0] = fmaf(p0[0], sa_a, c0[0]); c0[1] = fmaf(p0[1], sa_a, c0[1]);
++            c0[2] = fmaf(p0[2], sa_b, c0[2]); c0[3] = fmaf(p0[3], sa_b, c0[3]);
++            c1[0] = fmaf(p1[0], sa_a, c1[0]); c1[1] = fmaf(p1[1], sa_a, c1[1]);
++            c1[2] = fmaf(p1[2], sa_b, c1[2]); c1[3] = fmaf(p1[3], sa_b, c1[3]);
++        }
++    }
++
++    const int col0 = nb * 16 + 2 * (lane % 4);
++    #pragma unroll
++    for (int mc = 0; mc < MCH; ++mc) {
++        if (mc >= mch) break;
++        const int ra = mc * 16 + lane / 4, rb = ra + 8;
++        #pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const float* v = reinterpret_cast<const float*>(&c[mc][h]);
++            const int col = col0 + h * 8;
++            if constexpr (OUT_HALF) {
++                if (ra < rows) *reinterpret_cast<half2*>(Ch + (size_t)(row0 + ra) * N + col) = __floats2half2_rn(v[0], v[1]);
++                if (rb < rows) *reinterpret_cast<half2*>(Ch + (size_t)(row0 + rb) * N + col) = __floats2half2_rn(v[2], v[3]);
++            } else {
++                if (ra < rows) *reinterpret_cast<float2*>(C + (size_t)(row0 + ra) * N + col) = make_float2(v[0], v[1]);
++                if (rb < rows) *reinterpret_cast<float2*>(C + (size_t)(row0 + rb) * N + col) = make_float2(v[2], v[3]);
++            }
++        }
++    }
++}
++
++static void launch_do_gemm_fp8(const uint8_t* A, const float* a_scales, void* C, int K, int N, int R_stride,
++                               const torch::Tensor& job_row0, const torch::Tensor& job_rows,
++                               const torch::Tensor& job_trellis, int64_t bits, int64_t cb, cudaStream_t stream)
++{
++    const int J = job_row0.size(0);
++    TORCH_CHECK(K % 256 == 0 && N % 128 == 0, "K % 256 == 0 and N % 128 == 0 required");
++    if (J == 0) return;
++    dim3 grid(N / 128, J);
++    if (bits == 3 && cb == 2)
++        do_gemm_fp8_slab_kernel<3, 2, 256, 128, true><<<grid, 256, 0, stream>>>(
++            A, a_scales, C, job_row0.data_ptr<int>(), job_rows.data_ptr<int>(),
++            job_trellis.data_ptr<int64_t>(), K, N, R_stride);
++    else if (bits == 4 && cb == 2)
++        do_gemm_fp8_slab_kernel<4, 2, 256, 128, true><<<grid, 256, 0, stream>>>(
++            A, a_scales, C, job_row0.data_ptr<int>(), job_rows.data_ptr<int>(),
++            job_trellis.data_ptr<int64_t>(), K, N, R_stride);
++    else TORCH_CHECK(false, "unsupported bits/cb for do_gemm_fp8");
++}
++
++void do_moe_fp8_gc(
++    torch::Tensor x_bf16, torch::Tensor out, torch::Tensor tok, torch::Tensor inv, torch::Tensor wts, torch::Tensor row_exp,
++    torch::Tensor job_row0, torch::Tensor job_rows, torch::Tensor job_exp,
++    torch::Tensor g_tr, torch::Tensor g_suh, torch::Tensor g_svh,
++    torch::Tensor u_tr, torch::Tensor u_suh, torch::Tensor u_svh,
++    torch::Tensor d_tr, torch::Tensor d_suh, torch::Tensor d_svh,
++    torch::Tensor xg_buf, torch::Tensor cg, torch::Tensor cu, torch::Tensor act_fp8,
++    torch::Tensor xg_sc, torch::Tensor xu_sc, torch::Tensor act_sc,
++    int64_t bits, int64_t cb, int64_t n_exp, int64_t topk)
++{
++    const at::cuda::OptionalCUDAGuard guard(device_of(x_bf16));
++    auto stream = at::cuda::getCurrentCUDAStream().stream();
++    const int R = tok.size(0), hidden = x_bf16.size(1), inter = cg.size(1), T = out.size(0);
++    if (R == 0) return;
++    const int R_stride = xg_sc.size(1);
++    TORCH_CHECK(x_bf16.scalar_type() == torch::kBFloat16 && out.scalar_type() == torch::kBFloat16, "bf16 in/out");
++    TORCH_CHECK(R == T * topk && R <= R_stride, "bad R / R_stride");
++    auto jg = g_tr.index_select(0, job_exp), ju = u_tr.index_select(0, job_exp), jd = d_tr.index_select(0, job_exp);
++    const int TH = 256;
++    auto blocks = [&](int64_t warps) { return (int)((warps * 32 + TH - 1) / TH); };
++
++    uint8_t* xg_fp8 = reinterpret_cast<uint8_t*>(xg_buf.data_ptr());
++    uint8_t* xu_fp8 = xg_fp8 + (size_t)R * hidden;
++
++    k_gather_had3_bf16_fp8<<<blocks((int64_t)R * (hidden / 256)), TH, 0, stream>>>(
++        (const __nv_bfloat16*)x_bf16.data_ptr(), tok.data_ptr<int64_t>(), row_exp.data_ptr<int>(),
++        g_suh.data_ptr<int64_t>(), u_suh.data_ptr<int64_t>(),
++        xg_fp8, xu_fp8, xg_sc.data_ptr<float>(), xu_sc.data_ptr<float>(),
++        R, R_stride, hidden, (int)n_exp);
++
++    launch_do_gemm_fp8(xg_fp8, xg_sc.data_ptr<float>(), cg.data_ptr(), hidden, inter, R_stride,
++                       job_row0, job_rows, jg, bits, cb, stream);
++    launch_do_gemm_fp8(xu_fp8, xu_sc.data_ptr<float>(), cu.data_ptr(), hidden, inter, R_stride,
++                       job_row0, job_rows, ju, bits, cb, stream);
++
++    k_guad_inkling2_fp8<<<blocks((int64_t)R * (inter / 256)), TH, 0, stream>>>(
++        (const half*)cg.data_ptr(), (const half*)cu.data_ptr(), row_exp.data_ptr<int>(),
++        g_svh.data_ptr<int64_t>(), u_svh.data_ptr<int64_t>(), d_suh.data_ptr<int64_t>(),
++        (uint8_t*)act_fp8.data_ptr(), act_sc.data_ptr<float>(),
++        R, R_stride, inter, (int)n_exp);
++
++    launch_do_gemm_fp8((const uint8_t*)act_fp8.data_ptr(), act_sc.data_ptr<float>(), xg_buf.data_ptr(), inter, hidden, R_stride,
++                       job_row0, job_rows, jd, bits, cb, stream);
++
++    k_combine<<<blocks((int64_t)T * (hidden / 128)), TH, 0, stream>>>(
++        (const half*)xg_buf.data_ptr(), (__nv_bfloat16*)out.data_ptr(),
++        inv.data_ptr<int64_t>(), (const half*)wts.data_ptr(), row_exp.data_ptr<int>(), d_svh.data_ptr<int64_t>(),
++        T, (int)topk, hidden, (int)n_exp);
++}
++
++
+ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
+ {
+     m.def("do_gemm", &do_gemm, "decode-once grouped EXL3 GEMM (prefill MoE)");
+     m.def("build_jobs", &build_jobs, "MoE job builder (count, scan, scatter)");
+     m.def("do_moe_gc", &do_moe_gc, "do_moe with gather-combine output (bf16, no atomics)");
++    m.def("do_moe_fp8_gc", &do_moe_fp8_gc, "FP8 E4M3 do_moe with fused per-256-slab Hadamard and gather-combine");
+     m.def("do_moe", &do_moe, "decode-once big-expert MoE pipeline (gather+had, gate/up GEMM, guad, down GEMM, had+scatter)");
+ }
